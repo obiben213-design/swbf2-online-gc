@@ -1310,7 +1310,11 @@ local function host_create_game(map, pass)
    local prefs = ScriptCB_GetNetGameDefaults()
    if type(prefs) == "table" then
       prefs.PasswordStr = pass
-      prefs.bIsPrivate = 1 -- not listed in the server browser
+      -- Public (listed in the server browser, behind the password). A private
+      -- session never connected a player over the internet, while the same
+      -- player joined a public match from the same host at once: the game's
+      -- online service seems to link players only to listed sessions.
+      prefs.bIsPrivate = 0
       -- Teams are not balanced by the server: with that on, the first
       -- player in gets team 1, whatever the map calls team 1. Off, each
       -- machine's "Auto" side choice uses its own faction.
