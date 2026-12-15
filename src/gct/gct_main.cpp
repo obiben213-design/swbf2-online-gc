@@ -13,6 +13,7 @@
 #include <cstring>
 #include <detours.h>
 
+#include "net_trace.hpp"
 #include "exe_check.hpp"
 #include "hooks.hpp"
 #include "lua_bridge.hpp"
@@ -224,6 +225,7 @@ extern "C" __declspec(dllexport) BOOL __cdecl GCT_Init(uintptr_t exe_base, const
       gc_sync_init(ini_path);
       hooks_install(exe_base, ini_path);
       battle_init();
+      net_trace_install();
    } else {
       log_line("Executable not recognized. Mod disabled; the game runs normally.");
       // A message box cannot be shown under the loader lock, so use a thread.

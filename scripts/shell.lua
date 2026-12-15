@@ -759,6 +759,11 @@ end
 
 -- Shows the current turn and credits on whichever GC screen is open.
 function gct_refresh_player_text()
+   -- Not before the galaxy is set up (the game's own UpdatePlayerText reads
+   -- the team names it makes then; a player still in the waiting room has none).
+   if type(ifs_freeform_main.teamName) ~= "table" then
+      return
+   end
    local screens = { ifs_freeform_fleet, ifs_freeform_purchase_unit, ifs_freeform_purchase_tech,
                      ifs_freeform_battle_mode, ifs_freeform_battle_card }
    for i = 1, table.getn(screens) do
@@ -1526,6 +1531,9 @@ local function battle_join_tick()
          -- The host's battle did not start loading here: join it again.
          battle.retries = (battle.retries or 0) + 1
          battle_log("the battle did not start loading here; joining again (" .. battle.retries .. ")")
+         if GCT_NetTraceDump then
+            GCT_NetTraceDump() -- where this machine's game sent its packets, and what came back
+         end
          if ScriptCB_CancelLobby then ScriptCB_CancelLobby() end
          if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end
          battle_step("find")
@@ -2708,6 +2716,9 @@ end)
 -- Show whose turn it is in the player text of every GC screen.
 wrap(ifs_freeform_main, "UpdatePlayerText", function(original)
    return function(self, elem)
+      if type(self.teamName) ~= "table" then
+         return -- the galaxy is not set up yet
+      end
       original(self, elem)
       local t = turn_state()
       if t and elem and elem.name and not GCT_NetIsHost() and

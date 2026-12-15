@@ -1,3 +1,4 @@
+#include "net_trace.hpp"
 #include "lua_bridge.hpp"
 
 #include <windows.h>
@@ -425,6 +426,7 @@ void lua_bridge_on_new_state(lua_State* L)
    lua::set_global_function(L, "GCT_Clock", GCT_Clock);
    gc_sync_register(L);
    battle_register(L);
+   net_trace_register(L);
 
    ++g_env_count;
    g_scripts_pending = true;

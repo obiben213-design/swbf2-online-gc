@@ -167,6 +167,18 @@ local function set_line(screen, i, text)
    end
 end
 
+-- A host on another mod version: its galaxy is not loaded here.
+if type(gct_apply_galaxy) == "function" and not gct_apply_galaxy_unchecked then
+   gct_apply_galaxy_unchecked = gct_apply_galaxy
+   gct_apply_galaxy = function(state, in_place)
+      if gct_version_blocked then
+         GCT_Log("online: ignored a galaxy from a host on another mod version")
+         return
+      end
+      return gct_apply_galaxy_unchecked(state, in_place)
+   end
+end
+
 -- The screen helpers, for chat.lua (it runs after this file).
 gct_ui = { U = U, log = log, safe_text = safe_text, new_layout = new_layout, set_label = set_label,
            set_title = set_title, relayout = relayout, enter_screen = enter_screen, accept_ok = accept_ok,
@@ -513,6 +525,7 @@ local kFindModes = { "any", "coop", "versus" }
 local join_code_pending
 local join_code_sent
 local function join_found(lobby, label, code)
+   gct_version_blocked = nil
    gct_room = nil
    room_host = nil
    room_closed = nil
@@ -925,7 +938,35 @@ end
 
 local shell_on_net = gct_on_net_event
 local left_turn -- player: the turn state when the host left (seats, sides)
+gct_version_kick = {} -- host: peers on another mod version -> frames until disconnected
 function gct_on_net_event(kind, peer, text)
+   -- Everyone in a game runs the same mod version: a different one can join
+   -- battles the wrong way or read the galaxy differently. The version is the
+   -- text of the "joined" event (from the mod's own handshake).
+   if kind == "joined" and type(text) == "string" and string.find(text, "^%d+%.%d+") and
+      text ~= GCT_Version() then
+      local theirs = safe_text(text, 16)
+      if GCT_NetIsHost() then
+         log(GCT_NetName(peer) .. " has mod " .. theirs .. ", this game needs " .. GCT_Version() .. "; disconnecting")
+         GCT_GcSend(peer, { kind = "version", need = GCT_Version() })
+         gct_version_kick[peer] = 20
+         code_kicked[peer] = true -- no "left the game" notice for them
+      else
+         log("the host has mod " .. theirs .. ", this machine " .. GCT_Version() .. "; leaving")
+         gct_version_blocked = true
+         GCT_NetLeave()
+         gct_room = nil
+         room_host = nil
+         room_closed = true
+         room_note = "That game uses mod " .. theirs .. "; you have " .. GCT_Version() .. "."
+         if ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("gct_mp_room") then
+            ScriptCB_PopScreen("gct_mp_online")
+         end
+         gct_online_notice("That game uses mod version " .. theirs .. " and you have " .. GCT_Version() ..
+                ". Everyone needs the same version (see the mod's GitHub releases).")
+      end
+      return
+   end
    if not GCT_NetIsHost() and kind == "left" then
       left_turn = GCT_KeepGet("turn") -- the shell clears it below
    end
@@ -1234,6 +1275,14 @@ local function host_frame()
    host_ticks = host_ticks + 1
    if math.mod(host_ticks, 30) == 1 then
       host_publish()
+   end
+   for peer, left in pairs(gct_version_kick) do
+      if left <= 0 then
+         gct_version_kick[peer] = nil
+         GCT_NetKick(peer)
+      else
+         gct_version_kick[peer] = left - 1
+      end
    end
    for peer, waited in pairs(code_waiting) do
       if waited >= 100 then

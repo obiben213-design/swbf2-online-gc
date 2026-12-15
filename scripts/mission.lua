@@ -563,6 +563,9 @@ if type(live) == "table" then
             begun = true
             GCT_BattleHoldPregame(false)
             GCT_Log("battle: not everyone loaded in " .. kWaitSeconds .. " s; the battle is called off")
+            if GCT_NetTraceDump then
+               GCT_NetTraceDump() -- whether the players' packets reached this machine
+            end
             live.cancelled = true
             GCT_KeepSet("battle_live", live)
             GCT_BattleIgnoreResult(true)

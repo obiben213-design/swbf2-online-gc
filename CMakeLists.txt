@@ -52,6 +52,7 @@ add_library(gct SHARED
    src/gct/lua_bridge.cpp
    src/gct/gc_sync.cpp
     src/gct/battle.cpp
+   src/gct/net_trace.cpp
    src/gc/value.cpp
    src/net/wire.cpp
    src/net/local_transport.cpp
