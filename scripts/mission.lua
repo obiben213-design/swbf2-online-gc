@@ -1,0 +1,573 @@
+-- Online Galactic Conquest: mission script.
+--
+-- Runs in each battle's Lua environment, once, on the first frame after the
+-- battle has loaded. In an online Galactic Conquest battle it also:
+--   * sets the respawn time (the game forces 15 s online; ours is 5 s),
+--   * tells the host this machine has loaded, and on the host starts the
+--     battle once every player is in (or after a time limit).
+--
+-- Functions from the mod: GCT_Log(text), GCT_Version(), GCT_Ping(),
+-- GCT_NetIsHost(), GCT_NetSelf(), GCT_NetName(id), GCT_GcSend(peer, table),
+-- GCT_KeepGet(name), GCT_KeepSet(name, value), GCT_BattleSpawnDelay(seconds),
+-- GCT_BattleEndPregame().
+
+GCT_Log("mission.lua: mod " .. GCT_Version() .. ", ping -> " .. GCT_Ping())
+
+local kRespawnSeconds = 5
+local kWaitSeconds = 90 -- the most the host waits for players to load
+
+local live = GCT_KeepGet("battle_live")
+local function now()
+   if GCT_Clock then
+      return GCT_Clock() -- real time
+   end
+   return ScriptCB_GetMissionTime and ScriptCB_GetMissionTime() or 0
+end
+
+if type(live) == "table" then
+   local started = now()
+   local respawn_set = 0
+   local loaded = {}
+   -- (begun: declared with the quit rules below)
+   local all_in_at -- when everyone had loaded (the battle starts 5 s later)
+   local last_note = now()
+   local gone = {}
+   local out = {} -- players who have left the end-of-battle stats
+   local surrendered = {} -- co-op players who quit on purpose
+
+   local respawn_tries = 0
+   local function set_respawn()
+      respawn_tries = respawn_tries + 1
+      if GCT_BattleSpawnDelay(kRespawnSeconds) then
+         if respawn_set == 0 then
+            GCT_Log("battle: respawn time " .. kRespawnSeconds .. " s")
+         end
+         respawn_set = respawn_set + 1
+      end
+   end
+   set_respawn()
+
+   -- Which team this machine's faction is on this map (logged, so a wrong
+   -- side shows in the log).
+   local side_ids = { all = 1, imp = 2, rep = 3, cis = 4 }
+   local code = GCT_KeepGet("battle_side")
+   local my_team -- this machine's faction's team on this map
+   if GetTeamFactionId and type(code) == "string" then
+      local f1, f2 = GetTeamFactionId(1), GetTeamFactionId(2)
+      local want = side_ids[code]
+      my_team = (f1 == want and 1) or (f2 == want and 2) or nil
+      GCT_Log("battle: on this map team 1 is faction " .. tostring(f1) .. ", team 2 is faction " ..
+              tostring(f2) .. "; this machine (" .. code .. ") belongs on team " .. tostring(my_team))
+   end
+   -- The side select can only pick this machine's team (or spectate): the
+   -- game reads whichever button the mouse was last over when it is clicked.
+   -- In co-op every human is on that side, so it is every player's start
+   -- team too (the game's own balancing split two players across the sides).
+   if GCT_BattleWantTeam then
+      GCT_BattleWantTeam(my_team or 0, live.mode == "coop")
+   end
+   -- Versus: each player's side, by their galaxy team's faction. The game's
+   -- own balancing gave the host team 2 and the first player team 1 whatever
+   -- their factions, and put them there on spawns and hero respawns.
+   if live.mode == "versus" and GCT_BattlePlayerTeam and GetTeamFactionId and type(live.teams) == "table"
+      and type(live.codes) == "table" then
+      GCT_BattlePlayerTeam()
+      local f1, f2 = GetTeamFactionId(1), GetTeamFactionId(2)
+      for peer, gc_team in pairs(live.teams) do
+         local id = side_ids[live.codes[gc_team]]
+         local team = (f1 == id and 1) or (f2 == id and 2) or nil
+         if team and type(peer) == "string" then
+            GCT_BattlePlayerTeam(peer, team)
+            GCT_Log("battle: " .. GCT_NetName(peer) .. " (" .. tostring(live.codes[gc_team]) .. ") is on team " .. team)
+         end
+      end
+   end
+
+   -- The leader bonus for a team with no human player: the game never makes
+   -- an AI soldier the hero in an online battle. The host does: once the
+   -- bonus has unlocked the leader, the next soldier of that team waiting to
+   -- respawn comes back as the hero (the game picks the hero class for it).
+   -- After the hero dies, the next one comes after the bonus's 120 s.
+   local ai_leaders = {} -- battle team -> { died_at = time the hero died }
+   if GCT_NetIsHost() and GCT_BattleHero and GetTeamFactionId and type(live.codes) == "table"
+      and type(live.msg) == "table" and type(live.msg.bonus) == "table" then
+      local human = {}
+      if live.host_team then
+         human[live.host_team] = true
+      end
+      for _, peer in ipairs(live.players or {}) do
+         if type(live.teams) == "table" and live.teams[peer] then
+            human[live.teams[peer]] = true
+         end
+      end
+      for gc_team = 1, 2 do
+         local bonus = live.msg.bonus[gc_team]
+         local id = side_ids[live.codes[gc_team]]
+         if type(bonus) == "string" and string.find(bonus, "leader$") and not human[gc_team] and id then
+            local team = (GetTeamFactionId(1) == id and 1) or (GetTeamFactionId(2) == id and 2) or nil
+            if team then
+               ai_leaders[team] = {}
+               GCT_Log("battle: team " .. team .. " (the AI) has the leader bonus; the host gives it its hero")
+            end
+         end
+      end
+   end
+
+   local kHeroRespawn = 120 -- the leader bonus's wait after its hero dies
+
+   local function waiting_soldier(team)
+      if not (GetTeamSize and GetTeamMember and GetCharacterUnit) then
+         return nil
+      end
+      for i = 0, GetTeamSize(team) - 1 do
+         local who = GetTeamMember(team, i)
+         if who and not GetCharacterUnit(who) and not (IsCharacterHuman and IsCharacterHuman(who)) then
+            return who
+         end
+      end
+      return nil
+   end
+
+   local function tend_ai_leaders()
+      for team, state in pairs(ai_leaders) do
+         local unlocked, player, next_player, ai = GCT_BattleHero(team)
+         if ai ~= nil and ai >= 0 then
+            state.had_hero = true
+         elseif state.had_hero then
+            state.had_hero = nil
+            state.died_at = now()
+            GCT_Log("battle: team " .. team .. "'s AI leader died; the next comes in " .. kHeroRespawn .. " s")
+         end
+         if unlocked and ai == -1 and player == -1 and next_player == -1
+            and (not state.died_at or now() - state.died_at >= kHeroRespawn) then
+            local who = waiting_soldier(team)
+            if who and GCT_BattleSetAIHero(team, who) then
+               state.died_at = nil
+               state.had_hero = true
+            end
+         end
+      end
+   end
+
+   -- The side select: "Auto" (and the other side) mean this machine's
+   -- faction. The game's own Auto hands the choice to the server's team
+   -- balancing in an online game, which put players on the wrong side.
+   local side_noted
+   local buttons_noted
+
+   -- Hides the side select's Auto button and the other side's button, so the
+   -- only side to click is this machine's faction (and spectate). Setting the
+   -- choice alone lost to the mouse: passing over Auto just before the click
+   -- made the game read Auto.
+   local function hide_side_buttons(screen)
+      local other = "team" .. (3 - my_team)
+      local found, hidden = {}, {}
+      local function visit(t, depth, seen)
+         if depth > 3 or seen[t] then
+            return
+         end
+         seen[t] = true
+         for key, v in pairs(t) do
+            if type(v) == "table" then
+               local tag = (type(v.tag) == "string" and v.tag) or (type(key) == "string" and key) or nil
+               if tag == "auto" or tag == other or tag == "team1" or tag == "team2" or tag == "spec" then
+                  found[tag] = true
+               end
+               if (tag == "auto" or tag == other) and IFObj_fnSetVis then
+                  IFObj_fnSetVis(v, nil)
+                  hidden[tag] = true
+               else
+                  visit(v, depth + 1, seen)
+               end
+            end
+         end
+      end
+      visit(screen, 1, {})
+      if not buttons_noted then
+         buttons_noted = true
+         local f, h = {}, {}
+         for k, _ in pairs(found) do table.insert(f, k) end
+         for k, _ in pairs(hidden) do table.insert(h, k) end
+         GCT_Log("battle: side select buttons found: " .. table.concat(f, ", ") .. "; hidden: " ..
+                 (table.getn(h) > 0 and table.concat(h, ", ") or "none"))
+      end
+   end
+
+   -- Once this machine's player has picked a side (the class screen opens),
+   -- the sides are locked: the game otherwise lets a player change sides at
+   -- any time in an online battle (a click on the other side's emblem on the
+   -- class screen, or Back to the side select), and the host takes it.
+   -- Before the pick the lock stays off, or the side select offers only Auto.
+   local side_picked
+   local class_screen_wrapped
+   local function wrap_class_screen()
+      local screen = ifs_pc_SpawnSelect
+      if class_screen_wrapped or type(screen) ~= "table" or type(screen.Enter) ~= "function" then
+         return
+      end
+      class_screen_wrapped = true
+      local enter = screen.Enter
+      screen.Enter = function(this, a, b, c)
+         if my_team and not side_picked then
+            side_picked = true
+            GCT_Log("battle: side picked here; locking sides")
+         end
+         return enter(this, a, b, c)
+      end
+   end
+   wrap_class_screen()
+
+   local function keep_side()
+      wrap_class_screen()
+      local locked = false
+      if my_team and GCT_BattleLockSides then
+         locked = GCT_BattleLockSides(side_picked and true or false) and side_picked
+      end
+      local screen = my_team and not locked and ifs_sideselect1
+      if type(screen) ~= "table" then
+         return
+      end
+      hide_side_buttons(screen)
+      local want = "team" .. my_team
+      local cur = screen.CurButton
+      if cur ~= want and cur ~= "spec" then
+         screen.CurButton = want
+         if not side_noted then
+            side_noted = true
+            GCT_Log("battle: side select set to this machine's faction (team " .. my_team .. ")")
+         end
+      end
+   end
+   keep_side()
+
+   if GCT_NetIsHost() then
+      -- The host's game offers "Space to start" in the wait before the
+      -- battle; online the battle starts only once everyone has loaded.
+      GCT_BattleHoldPregame(true)
+   end
+   if not GCT_NetIsHost() and type(live.host) == "string" then
+      GCT_GcSend(live.host, { kind = "battle_loaded" })
+      GCT_Log("battle: loaded, told the host")
+   end
+
+   local function everyone_in()
+      if type(live.players) ~= "table" then
+         return true
+      end
+      for _, peer in ipairs(live.players) do
+         if not loaded[peer] then
+            return false
+         end
+      end
+      return true
+   end
+
+   -- Leaving on purpose (Quit in the pause menu) before the battle is over
+   -- is a surrender: that side loses. Leaving by accident (a crash, closing
+   -- the game, a lost connection) restarts the battle instead (below).
+   stock_quit_to_shell = ScriptCB_QuitToShell
+   local player_leaving -- a player told to leave by the host
+   local surrender_since -- host: when a surrender ended the battle (it leaves once the players have)
+   local host_left -- host: has left the battle
+   local pause_closed -- host: its pause menu was closed before it leaves
+
+   local function battle_over()
+      return ScriptCB_IsGameOver and ScriptCB_IsGameOver()
+   end
+
+   local begun -- the battle has started (set below); declared here for the quit rules
+
+   -- Before the battle has started (someone has not loaded), leaving calls it
+   -- off: no winner, the galaxy goes back to the attack. The players leave
+   -- first, then the host.
+   local function host_call_off(who)
+      GCT_Log("battle: " .. who .. " left before the battle started; it is called off (no winner)")
+      live.cancelled = true
+      GCT_KeepSet("battle_live", live)
+      GCT_BattleIgnoreResult(true)
+      surrender_since = now()
+      for _, peer in ipairs(live.players or {}) do
+         GCT_GcSend(peer, { kind = "battle_end_now" })
+      end
+   end
+
+   local function host_surrender(team, who)
+      if not begun then
+         return host_call_off(who)
+      end
+      local winner = 3 - team
+      GCT_Log("battle: " .. who .. " surrendered; team " .. winner .. " wins")
+      GCT_BattleForceResult(winner)
+      -- The players leave first, then the host: the host leaving first
+      -- closes the battle under them (they were dropped).
+      surrender_since = now()
+      for _, peer in ipairs(live.players or {}) do
+         GCT_GcSend(peer, { kind = "battle_end_now" })
+      end
+   end
+
+   if type(stock_quit_to_shell) == "function" then
+      ScriptCB_QuitToShell = function(a, b)
+         if GCT_NetIsHost() and surrender_since then
+            return -- already leaving, once the players are out
+         end
+         if not battle_over() then
+            if GCT_NetIsHost() then
+               host_surrender(live.host_team or 1, "the host")
+               return -- the host leaves once the players have (gct_on_frame)
+            elseif type(live.host) == "string" then
+               GCT_GcSend(live.host, { kind = "battle_surrender" })
+               GCT_Log("battle: surrendered")
+            end
+         end
+         return stock_quit_to_shell(a, b)
+      end
+   end
+
+   -- A player's connection to the host dropped during the battle (a crash,
+   -- the game closed): an accident.
+   function gct_on_net_event(kind, peer, text)
+      -- The galaxy's scripts are not running during a battle: players who
+      -- join or leave now are applied when the galaxy opens again.
+      if GCT_NetIsHost() and peer and (kind == "joined" or kind == "left") then
+         local changes = GCT_KeepGet("net_changes") or {}
+         if table.getn(changes) < 64 then
+            table.insert(changes, { kind = kind, peer = peer })
+            GCT_KeepSet("net_changes", changes)
+         end
+         if kind == "joined" then
+            GCT_Log("battle: " .. GCT_NetName(peer) .. " joined the game; they come in after the battle")
+         end
+      end
+      if kind == "left" and GCT_NetIsHost() and peer then
+         GCT_Log("battle: " .. GCT_NetName(peer) .. " lost the connection")
+         gct_battle_player_left(peer)
+      end
+      -- Shown in the galaxy after the battle (online.lua). A player whose
+      -- host left: the galaxy offers the next player the game.
+      if kind == "left" and peer then
+         local t = GCT_KeepGet("turn")
+         if not GCT_NetIsHost() and t and type(t.seats) == "table" and t.seats[1] == peer then
+            GCT_Log("battle: the host left")
+            GCT_KeepSet("host_left_battle", { peer = peer, turn = t })
+         else
+            local names = GCT_KeepGet("battle_left") or {}
+            if table.getn(names) < 8 then
+               table.insert(names, GCT_NetName(peer))
+               GCT_KeepSet("battle_left", names)
+            end
+         end
+      end
+   end
+
+   function gct_on_gc_message(from, m)
+      if type(m) ~= "table" then
+         return
+      end
+      if m.kind == "battle_loaded" and GCT_NetIsHost() then
+         loaded[from] = true
+         GCT_Log("battle: " .. GCT_NetName(from) .. " has loaded")
+      elseif m.kind == "battle_surrender" and GCT_NetIsHost() then
+         gone[from] = true
+         if live.mode == "versus" and type(live.teams) == "table" and live.teams[from] then
+            host_surrender(live.teams[from], GCT_NetName(from))
+         else
+            GCT_Log("battle: " .. GCT_NetName(from) .. " left the battle (co-op: it goes on)")
+            surrendered[from] = true
+         end
+      elseif m.kind == "battle_end_now" and not GCT_NetIsHost() and from == live.host then
+         if not player_leaving then
+            player_leaving = true
+            GCT_GcSend(live.host, { kind = "battle_out" })
+            GCT_Log("battle: the host ended the battle (a surrender); leaving first")
+            stock_quit_to_shell()
+         end
+      elseif m.kind == "battle_out" and GCT_NetIsHost() then
+         out[from] = true
+         GCT_Log("battle: " .. GCT_NetName(from) .. " is leaving the stats")
+      elseif m.kind == "battle_left" and GCT_NetIsHost() then
+         if type(m.winner) == "number" and m.winner > 0 then
+            GCT_Log("battle: " .. GCT_NetName(from) .. " saw the battle end")
+            return
+         end
+         GCT_Log("battle: " .. GCT_NetName(from) .. " left the battle")
+         gct_battle_player_left(from)
+      end
+   end
+
+   -- Versus: a team with no player left in the battle cancels it; the galaxy
+   -- goes back to before the battle and it starts again from the attack.
+   -- Co-op: the battle goes on and the player can join again.
+   function gct_battle_player_left(peer)
+      if ScriptCB_IsGameOver and ScriptCB_IsGameOver() then
+         return -- the battle is over; everyone is leaving
+      end
+      if surrender_since then
+         return -- already ending (a surrender)
+      end
+      gone[peer] = true
+      if live.mode ~= "versus" then
+         -- Co-op: the battle goes on; a player who dropped by accident is
+         -- let back in (one who quit on purpose is not pulled back).
+         if type(live.msg) == "table" and not surrendered[peer] then
+            GCT_GcSend(peer, live.msg)
+            GCT_Log("battle: " .. GCT_NetName(peer) .. " can join again")
+         end
+         return
+      end
+      if type(live.teams) ~= "table" then
+         return
+      end
+      local team = live.teams[peer]
+      for _, other in ipairs(live.players or {}) do
+         if not gone[other] and live.teams[other] == team then
+            return -- a teammate is still in
+         end
+      end
+      if team == live.host_team then
+         return
+      end
+      GCT_Log("battle: team " .. tostring(team) .. " has no player left; the battle is cancelled")
+      live.cancelled = true
+      GCT_KeepSet("battle_live", live)
+      GCT_BattleIgnoreResult(true) -- no winner: the galaxy goes back to the attack
+      if stock_quit_to_shell then
+         stock_quit_to_shell()
+      end
+   end
+
+   -- The end-of-battle stats: the game can leave them at once (it did on the
+   -- host). Hold them on screen for a few seconds on every machine first.
+   -- Counted in mod ticks (10 a second, real time): the battle clock may stop
+   -- once it is over.
+   -- Players leave first (each tells the host), then the host: a host that
+   -- leaves first ends the session under the players ("connection lost").
+   local kStatsTicks = 50
+   local kHostWaitTicks = 150 -- the most the host waits for players to leave
+   local stats_ticks -- ticks left before the stats close
+   local left -- this machine has left the stats
+
+   local function all_out()
+      for _, peer in ipairs(live.players or {}) do
+         if not out[peer] and not gone[peer] then
+            return false
+         end
+      end
+      return true
+   end
+
+   local function may_leave()
+      if stats_ticks > 0 then
+         return false
+      end
+      if GCT_NetIsHost() then
+         return all_out() or stats_ticks <= -kHostWaitTicks
+      end
+      return true
+   end
+
+   local function leave_stats(quit)
+      if not GCT_NetIsHost() and type(live.host) == "string" then
+         GCT_GcSend(live.host, { kind = "battle_out" })
+      end
+      GCT_Log("battle: leaving the stats")
+      if GCT_NetIsHost() then
+         quit()
+      else
+         -- A player's stats screen never closes by itself (the host's game
+         -- ends it); a player leaves the battle the way Quit does.
+         stock_quit_to_shell()
+      end
+   end
+
+   local function stats_start()
+      if not stats_ticks then
+         stats_ticks = kStatsTicks
+         GCT_Log("battle: over; stats for 5 s")
+      end
+   end
+   local stock_quit_from_stats = ScriptCB_QuitFromStats
+   if type(stock_quit_from_stats) == "function" then
+      ScriptCB_QuitFromStats = function(a, b)
+         stats_start()
+         if not left and may_leave() and stock_quit_from_stats then
+            left = true
+            local quit = stock_quit_from_stats
+            stock_quit_from_stats = nil
+            return leave_stats(function() return quit(a, b) end)
+         end
+      end
+   end
+
+   function gct_on_frame()
+      -- The host's Quit leaves its pause menu open while it waits for the
+      -- players. Close it the game's own way first (the way Resume does), so
+      -- the host does not leave the battle with the pause menu still up: its
+      -- mouse did not work in the galaxy afterwards.
+      if surrender_since and GCT_NetIsHost() and not host_left and not pause_closed then
+         pause_closed = true
+         if ScriptCB_Unpause then
+            local ok = pcall(ScriptCB_Unpause)
+            GCT_Log("battle: closed the host's pause menu before leaving" .. (ok and "" or " (failed)"))
+         end
+         return -- leave on a later frame
+      end
+      if surrender_since and GCT_NetIsHost() and not host_left
+         and (all_out() or now() - surrender_since > 10) then
+         host_left = true
+         GCT_Log("battle: the players are out; the host leaves")
+         stock_quit_to_shell()
+      end
+      -- The end is seen on every machine (a player's game is not asked to
+      -- close the stats, so it does not wait for that).
+      if not stats_ticks and battle_over() then
+         stats_start()
+      end
+      if stats_ticks and not left then
+         stats_ticks = stats_ticks - 1
+         if may_leave() then
+            left = true
+            local quit = stock_quit_from_stats or stock_quit_to_shell
+            stock_quit_from_stats = nil
+            leave_stats(quit)
+         end
+      end
+      -- Some missions set the respawn time again after loading.
+      if respawn_tries < 3 and now() - started > 5 * respawn_tries then
+         set_respawn()
+      end
+      -- A line now and then, so a log that stops shows when.
+      if now() - (last_note or 0) >= 60 then
+         last_note = now()
+         GCT_Log("battle: still in, " .. math.floor(now() - started) .. " s")
+      end
+      keep_side()
+      if begun then
+         tend_ai_leaders()
+      end
+      if GCT_NetIsHost() and not begun then
+         if everyone_in() and not all_in_at then
+            all_in_at = now()
+            GCT_Log("battle: everyone has loaded; starting in 5 s")
+         end
+         if all_in_at and now() - all_in_at >= 5 then
+            begun = true
+            GCT_BattleHoldPregame(false)
+            GCT_BattleEndPregame()
+            if live.mode == "versus" and GCT_BattlePlayerTeamsCheck then
+               GCT_BattlePlayerTeamsCheck() -- logs anyone whose side could not be set
+            end
+         elseif not all_in_at and now() - started > kWaitSeconds then
+            -- A battle never starts without everyone: it is called off and
+            -- the galaxy goes back to the attack.
+            begun = true
+            GCT_BattleHoldPregame(false)
+            GCT_Log("battle: not everyone loaded in " .. kWaitSeconds .. " s; the battle is called off")
+            live.cancelled = true
+            GCT_KeepSet("battle_live", live)
+            GCT_BattleIgnoreResult(true)
+            stock_quit_to_shell()
+         end
+      end
+   end
+end

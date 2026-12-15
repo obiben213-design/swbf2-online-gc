@@ -1,0 +1,1604 @@
+-- ===========================================================================
+-- online.lua: the online Galactic Conquest menus (Phase 7), run after
+-- shell.lua in every shell Lua environment.
+--
+-- An "Online Galactic Conquest" button on the Galactic Conquest page
+-- (Single Player) opens the hub: host a game, or join a friend's. Hosting goes through one
+-- settings screen (mode, privacy, players, AFK time) to the waiting room,
+-- where players gather (and in versus pick a side) until the host starts and
+-- picks the galaxy on the game's own Galactic Conquest screen. Players can
+-- still drop in after that, as before.
+--
+-- Every screen is built the way the stock screens are (NewIFShellScreen,
+-- AddVerticalButtons, AddIFScreen). The game creates a screen's elements in
+-- AddIFScreen, so the new button is created on its own with AddIFObjContainer
+-- under "ifs_sp_gc_main.buttons" and added to that page's layout, so the
+-- stock ShowHideVerticalButtons places it with the others.
+--
+-- This is Lua 5.0: no # operator (use table.getn), varargs come in `arg`.
+-- ===========================================================================
+
+local function U(s)
+   return ScriptCB_tounicode(s)
+end
+
+local function log(s)
+   GCT_Log("online: " .. s)
+end
+
+-- Text from another player, made safe to show: printable ASCII, short.
+local function safe_text(s, max)
+   if type(s) ~= "string" then
+      return "?"
+   end
+   s = string.gsub(s, "[^%w%s%p]", "?")
+   if string.len(s) > (max or 24) then
+      s = string.sub(s, 1, max or 24)
+   end
+   return s
+end
+
+local function needed(names)
+   for i = 1, table.getn(names) do
+      if _G[names[i]] == nil then
+         log("not available here (" .. names[i] .. " missing); the online menus are off")
+         return false
+      end
+   end
+   return true
+end
+
+if not needed({ "NewIFShellScreen", "NewIFContainer", "NewIFText", "AddVerticalButtons",
+                "ShowHideVerticalButtons", "AddIFScreen", "AddIFObjContainer", "ScriptCB_tounicode",
+                "RoundIFButtonLabel_fnSetUString", "IFText_fnSetUString", "SetCurButton" }) then
+   return
+end
+
+-- The host's settings for this session (read by shell.lua).
+local kModes = { "coop", "versus" }
+local kModeNames = { coop = "Co-op", versus = "Versus" }
+local kPrivacy = { "friends", "public", "code" }
+local kPrivacyNames = { friends = "Friends only", public = "Public", code = "Join code only" }
+local kAfk = { 120, 180, 300, 600 }
+
+local function settings()
+   local s = GCT_KeepGet("host_settings")
+   if type(s) ~= "table" then
+      s = { mode = "coop", privacy = "friends", players = 4, afk = 180 }
+   end
+   return s
+end
+
+local function next_in(list, value)
+   for i = 1, table.getn(list) do
+      if list[i] == value then
+         return list[math.mod(i, table.getn(list)) + 1]
+      end
+   end
+   return list[1]
+end
+
+-- ---- Building screens ---------------------------------------------------------
+
+local function new_layout(title, buttons)
+   local list = {}
+   for i = 1, table.getn(buttons) do
+      list[i] = { tag = buttons[i], string = "common.ok" }
+   end
+   -- A label's width is fixed when its button is built (from this width).
+   return { xWidth = 520, width = 520, xSpacing = 10, ySpacing = 5, font = gMenuButtonFont,
+            buttonlist = list, title = title }
+end
+
+local function set_label(screen, tag, text)
+   local b = screen.buttons[tag]
+   if b then
+      RoundIFButtonLabel_fnSetUString(b, U(text))
+   end
+end
+
+local function set_title(screen, text)
+   if screen.buttons._titlebar_ then
+      IFText_fnSetUString(screen.buttons._titlebar_, U(text))
+   end
+end
+
+local function relayout(screen, layout)
+   screen.CurButton = ShowHideVerticalButtons(screen.buttons, layout) or screen.CurButton
+   SetCurButton(screen.CurButton)
+end
+
+local function enter_screen(this, bFwd, layout)
+   if gIFShellScreenTemplate_fnEnter then
+      gIFShellScreenTemplate_fnEnter(this, bFwd)
+   end
+   relayout(this, layout)
+end
+
+local function accept_ok(this)
+   if gShellScreen_fnDefaultInputAccept and gShellScreen_fnDefaultInputAccept(this) then
+      return false
+   end
+   if ifelm_shellscreen_fnPlaySound then
+      ifelm_shellscreen_fnPlaySound(this.acceptSound)
+   end
+   return true
+end
+
+local function push(screen)
+   if ifs_movietrans_PushScreen then
+      ifs_movietrans_PushScreen(screen)
+   else
+      ScriptCB_PushScreen(screen.ScreenName)
+   end
+end
+
+-- A screen like the stock multiplayer ones, plus `lines` text lines above the
+-- buttons (the waiting room's player list, a status line).
+local function make_screen(name, layout, lines, handlers, buttons_y)
+   local t = {
+      nologo = 1,
+      bg_texture = "iface_bgmeta_space",
+      movieIntro = nil,
+      movieBackground = nil,
+      buttons = NewIFContainer({ ScreenRelativeX = 0.5, ScreenRelativeY = buttons_y or 0.62 }),
+   }
+   if lines and lines > 0 then
+      t.lines = NewIFContainer({ ScreenRelativeX = 0.5, ScreenRelativeY = 0.1 })
+      for i = 1, lines do
+         t.lines["l" .. i] = NewIFText({ font = "gamefont_small", textw = 520, texth = 22, x = -260,
+                                         y = (i - 1) * 24, halign = "left", valign = "top",
+                                         nocreatebackground = 1, string = "" })
+      end
+   end
+   for k, v in pairs(handlers) do
+      t[k] = v
+   end
+   local screen = NewIFShellScreen(t)
+   screen.CurButton = AddVerticalButtons(screen.buttons, layout)
+   AddIFScreen(screen, name)
+   return screen
+end
+
+local function set_line(screen, i, text)
+   local l = screen.lines and screen.lines["l" .. i]
+   if l then
+      IFText_fnSetUString(l, U(text or ""))
+   end
+end
+
+-- The screen helpers, for chat.lua (it runs after this file).
+gct_ui = { U = U, log = log, safe_text = safe_text, new_layout = new_layout, set_label = set_label,
+           set_title = set_title, relayout = relayout, enter_screen = enter_screen, accept_ok = accept_ok,
+           push = push, make_screen = make_screen, set_line = set_line }
+
+-- ---- State ----------------------------------------------------------------------
+
+-- The waiting room: the host's list of players and their sides, as last sent.
+gct_room = gct_room or nil      -- player: the host's latest room message
+local room_host                 -- player: the host's ID
+local room_started              -- host: Start was pressed (the galaxy is being picked)
+local room_note = ""            -- a status line for the room
+local room_closed               -- player: the host closed the connection (keep its note)
+local connect_wait = 0          -- player: seconds spent connecting
+
+local function hosting()
+   return GCT_NetIsHost() and true or false
+end
+
+local function room_players_host()
+   local s = settings()
+   local seats = GCT_KeepGet("seats") or { GCT_NetSelf() }
+   local picks = GCT_KeepGet("team_picks") or {}
+   local list = {}
+   local have_self = false
+   for i = 1, table.getn(seats) do
+      have_self = have_self or seats[i] == GCT_NetSelf()
+   end
+   if not have_self then
+      table.insert(seats, 1, GCT_NetSelf())
+   end
+   for i = 1, table.getn(seats) do
+      local id = seats[i]
+      local side = "host"
+      if s.mode == "versus" and id ~= GCT_NetSelf() then
+         side = picks[id] or "other"
+      end
+      table.insert(list, { id = id, name = GCT_NetName(id), side = side })
+   end
+   return list
+end
+
+-- ---- Screens ----------------------------------------------------------------------
+
+local hub_layout = new_layout("ifs.meta.title", { "rejoin", "find", "browse", "code", "friend", "host" })
+local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "players", "afk", "open" })
+local room_layout = new_layout("ifs.meta.title", { "start", "side", "leave" })
+local kFriendButtons = 8
+local friend_tags = {}
+for i = 1, kFriendButtons do
+   friend_tags[i] = "f" .. i
+end
+table.insert(friend_tags, "refresh")
+local friends_layout = new_layout("ifs.meta.title", friend_tags)
+
+local friend_list = {}
+
+gct_mp_room = nil
+gct_mp_opts = nil
+gct_mp_friends = nil
+
+local function room_refresh(this)
+   local s = settings()
+   local host = hosting()
+   local players, mode, started
+   if host then
+      players, mode, started = room_players_host(), s.mode, room_started
+   elseif type(gct_room) == "table" then
+      players, mode, started = gct_room.players or {}, gct_room.mode, gct_room.started
+   else
+      players, mode = {}, nil
+   end
+   local head
+   if host then
+      head = "Your game: " .. (kModeNames[s.mode] or s.mode) .. ", " .. (kPrivacyNames[s.privacy] or s.privacy) ..
+             ", up to " .. s.players .. " players"
+   elseif mode then
+      head = "Waiting for the host (" .. (kModeNames[mode] or "?") .. ")"
+   else
+      head = "Joining..."
+   end
+   set_line(this, 1, head)
+   local code = host and s.privacy == "code" and GCT_KeepGet("join_code")
+   set_line(this, 2, code and ("Join code: " .. string.sub(code, 1, 4) .. "-" .. string.sub(code, 5, 8) ..
+                               "   (give it to the players you want)") or "")
+   for i = 1, 8 do
+      local p = players[i]
+      local text = ""
+      if p then
+         text = safe_text(p.name, 24)
+         if mode == "versus" then
+            text = text .. "   (" .. (p.side == "host" and "host's side" or "other side") .. ")"
+         end
+         if i == 1 then
+            text = text .. "   - host"
+         end
+      end
+      set_line(this, i + 2, text)
+   end
+   local note = room_note
+   if started and not host then
+      note = "The host is picking the galaxy..."
+   end
+   set_line(this, 11, note)
+   -- Buttons: Start for the host; a side switch for versus players.
+   this.buttons.start.hidden = not host
+   this.buttons.side.hidden = host or mode ~= "versus"
+   set_label(this, "start", "Start")
+   set_label(this, "side", "Switch side")
+   set_label(this, "leave", "Leave")
+   set_title(this, host and "Waiting room (you are hosting)" or "Waiting room")
+   relayout(this, room_layout)
+end
+
+local function leave_room()
+   GCT_NetLeave()
+   gct_room = nil
+   room_host = nil
+   room_started = nil
+   room_note = ""
+   log("left the online game")
+end
+
+-- The host this player is connected to (chat.lua).
+function gct_chat_host()
+   local t = GCT_KeepGet("turn")
+   return room_host or (t and type(t.seats) == "table" and t.seats[1]) or nil
+end
+
+local function open_room()
+   if gct_mp_room then
+      push(gct_mp_room)
+   end
+end
+
+gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, room_layout)
+      this.next_send = 0
+      room_refresh(this)
+   end,
+   Update = function(this, fDt)
+      if gIFShellScreenTemplate_fnUpdate then
+         gIFShellScreenTemplate_fnUpdate(this, fDt)
+      end
+      this.next_send = (this.next_send or 0) - (fDt or 0)
+      if this.next_send > 0 then
+         return
+      end
+      this.next_send = 1
+      if hosting() then
+         local s = settings()
+         local msg = { kind = "room", mode = s.mode, started = room_started and true or nil,
+                       players = room_players_host() }
+         for _, p in ipairs(msg.players) do
+            if p.id ~= GCT_NetSelf() then
+               GCT_GcSend(p.id, msg)
+            end
+         end
+      elseif not GCT_NetIsHost() and not room_host and not gct_room and not room_closed then
+         room_note = "Connecting to the host..."
+         connect_wait = connect_wait + 1
+         if connect_wait > 15 then
+            -- Nobody answered: the game has closed (or the lobby is gone).
+            log("could not reach that game; giving up")
+            GCT_NetLeave()
+            room_closed = true
+            room_note = "Could not reach that game (it may have closed)."
+            if GCT_NetRememberGame then
+               GCT_NetRememberGame()
+            end
+         end
+      end
+      room_refresh(this)
+   end,
+   Input_Accept = function(this)
+      if not accept_ok(this) then
+         return
+      end
+      if this.CurButton == "start" and hosting() then
+         room_started = true
+         log("the host starts: picking the galaxy")
+         if ifs_sp_gc_main and ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_sp_gc_main") then
+            -- Back to the page the online menus came from, showing only the
+            -- galaxies (the page does not refresh its buttons on the way back).
+            if gct_gc_page_refresh then
+               ifs_sp_gc_main.CurButton = "1"
+               gct_gc_page_refresh(ifs_sp_gc_main)
+            end
+            ScriptCB_PopScreen("ifs_sp_gc_main")
+         elseif ifs_sp_gc_main then
+            push(ifs_sp_gc_main)
+         else
+            room_note = "Open Galactic Conquest from the single player menu to start."
+         end
+      elseif this.CurButton == "side" and room_host then
+         local mine = "other"
+         if type(gct_room) == "table" then
+            for _, p in ipairs(gct_room.players or {}) do
+               if p.id == GCT_NetSelf() then
+                  mine = p.side
+               end
+            end
+         end
+         GCT_GcSend(room_host, { kind = "room_side", side = (mine == "host") and "other" or "host" })
+      elseif this.CurButton == "leave" then
+         leave_room()
+         ScriptCB_PopScreen("gct_mp_online") -- back to the hub
+      end
+   end,
+   Input_Back = function(this)
+      leave_room()
+      ScriptCB_PopScreen("gct_mp_online")
+   end,
+}, 0.78) -- below the player list and the chat lines
+
+local opts_from_find -- the settings were opened by Find Match finding nothing
+
+local function opts_refresh(this)
+   local s = settings()
+   set_label(this, "mode", "Mode: " .. (kModeNames[s.mode] or s.mode))
+   set_label(this, "privacy", "Who can join: " .. (kPrivacyNames[s.privacy] or s.privacy))
+   set_label(this, "players", "Players: up to " .. s.players)
+   set_label(this, "afk", "Idle time before passing the turn: " .. math.floor(s.afk / 60) .. " min")
+   set_label(this, "open", "Open the game")
+   set_title(this, opts_from_find and "No open game found: host one" or "Host online Galactic Conquest")
+   relayout(this, opts_layout)
+end
+
+gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, opts_layout)
+      opts_refresh(this)
+   end,
+   Input_Accept = function(this)
+      if not accept_ok(this) then
+         return
+      end
+      local s = settings()
+      if this.CurButton == "mode" then
+         s.mode = next_in(kModes, s.mode)
+      elseif this.CurButton == "privacy" then
+         s.privacy = next_in(kPrivacy, s.privacy)
+      elseif this.CurButton == "players" then
+         s.players = (s.players >= 8) and 2 or (s.players + 1)
+      elseif this.CurButton == "afk" then
+         s.afk = next_in(kAfk, s.afk)
+      elseif this.CurButton == "open" then
+         -- Opened from Find Match and public: other players' Find Match can
+         -- join it (and two such games become one).
+         s.fm = (opts_from_find and s.privacy == "public") and true or nil
+         s.unlisted = nil
+         opts_from_find = nil
+         GCT_KeepSet("takeover_from", nil)
+         GCT_KeepSet("host_settings", s)
+         GCT_KeepSet("teams", nil)      -- a new game: no sides from an old one
+         GCT_KeepSet("team_picks", nil)
+         room_started = nil
+         room_note = ""
+         GCT_KeepSet("join_code", (s.privacy == "code" and GCT_NetMakeCode) and GCT_NetMakeCode() or nil)
+         gct_published = {}
+         if GCT_NetHost(s.privacy, s.players) then
+            log("hosting: " .. s.mode .. ", " .. s.privacy .. ", up to " .. s.players .. " players")
+            if GCT_NetRememberGame and GCT_NetLobbyId() ~= "" then
+               GCT_NetRememberGame(GCT_NetLobbyId(), safe_text(GCT_NetName(GCT_NetSelf()), 24), GCT_KeepGet("join_code"))
+            end
+            open_room()
+         else
+            log("could not host (see the Net: lines)")
+            set_title(this, "Could not open the game (see gct.log)")
+         end
+         return
+      end
+      GCT_KeepSet("host_settings", s)
+      opts_refresh(this)
+   end,
+   Input_Back = function(this)
+      opts_from_find = nil
+      ScriptCB_PopScreen()
+   end,
+})
+
+local function friends_refresh(this)
+   friend_list = GCT_NetFriendGames and GCT_NetFriendGames() or {}
+   for i = 1, kFriendButtons do
+      local f = friend_list[i]
+      this.buttons["f" .. i].hidden = not f
+      if f then
+         set_label(this, "f" .. i, safe_text(f.name, 20))
+      end
+   end
+   set_label(this, "refresh", "Refresh")
+   set_title(this, table.getn(friend_list) > 0 and "Join a friend's game" or "No friends are hosting right now")
+   relayout(this, friends_layout)
+end
+
+gct_mp_friends = make_screen("gct_mp_friends", friends_layout, 0, {
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, friends_layout)
+      friends_refresh(this)
+   end,
+   Input_Accept = function(this)
+      if not accept_ok(this) then
+         return
+      end
+      if this.CurButton == "refresh" then
+         friends_refresh(this)
+         return
+      end
+      local i = tonumber(string.sub(this.CurButton or "", 2))
+      local f = i and friend_list[i]
+      if f and type(f.lobby) == "string" then
+         gct_room = nil
+         room_host = nil
+         room_closed = nil
+         connect_wait = 0
+         room_note = "Connecting to " .. safe_text(f.name, 20) .. "..."
+         if GCT_NetJoin(f.lobby) then
+            log("joining " .. safe_text(f.name, 20))
+            open_room()
+         else
+            set_title(this, "Could not join (see gct.log)")
+         end
+      end
+   end,
+   Input_Back = function(this)
+      ScriptCB_PopScreen()
+   end,
+})
+
+-- ---- Finding games: browser, Find Match, join code ---------------------------------
+-- Public games publish gct_ values in their Steam lobby (see the frame code
+-- below); searches only ever see games of the same mod protocol (the native
+-- search adds that filter). A code-only game is public to Steam but not
+-- listed: only its code's hash is published, and the host checks the code
+-- itself when a player joins.
+
+local kEras = { "any", "cw", "gcw" }
+local kEraNames = { any = "Any", cw = "Clone Wars", gcw = "Galactic Civil War" }
+local kFindModes = { "any", "coop", "versus" }
+
+-- Joins a found game and opens the waiting room; `code` is sent to the host
+-- once connected (code-only games).
+local join_code_pending
+local join_code_sent
+local function join_found(lobby, label, code)
+   gct_room = nil
+   room_host = nil
+   room_closed = nil
+   connect_wait = 0
+   join_code_sent = nil
+   join_code_pending = code
+   room_note = "Connecting to " .. safe_text(label, 24) .. "..."
+   if GCT_NetJoin(lobby) then
+      log("joining " .. safe_text(label, 24))
+      open_room()
+      return true
+   end
+   return false
+end
+
+-- A found game: open, and (if given) of this mode and era.
+local function fits(g, mode, era)
+   if type(g) ~= "table" or type(g.lobby) ~= "string" then
+      return false
+   end
+   if (g.max or 0) > 0 and (g.members or 0) >= g.max then
+      return false -- full
+   end
+   if mode and mode ~= "any" and g.mode ~= mode then
+      return false
+   end
+   if era and era ~= "any" and g.era and g.era ~= "" and g.era ~= "any" and g.era ~= era then
+      return false
+   end
+   return true
+end
+
+local function game_label(g)
+   local era = kEraNames[g.era or ""] or "era not picked yet"
+   return safe_text(g.name, 18) .. "  -  " .. (kModeNames[g.mode or ""] or "?") .. ", " .. era .. ", " ..
+          (g.members or 0) .. "/" .. (g.max or 0) .. ((g.state == "playing") and ", playing" or "")
+end
+
+-- The browser: public games, refreshed on entering and on Refresh.
+local kBrowseRows = 8
+local browse_tags = {}
+for i = 1, kBrowseRows do
+   browse_tags[i] = "g" .. i
+end
+table.insert(browse_tags, "refresh")
+local browse_layout = new_layout("ifs.meta.title", browse_tags)
+local browse_list = {}
+local browse_searching
+
+local function browse_show(this)
+   for i = 1, kBrowseRows do
+      local g = browse_list[i]
+      this.buttons["g" .. i].hidden = not g
+      if g then
+         set_label(this, "g" .. i, game_label(g))
+      end
+   end
+   set_label(this, "refresh", "Refresh")
+   if browse_searching then
+      set_title(this, "Looking for games...")
+   elseif table.getn(browse_list) == 0 then
+      set_title(this, "No open games right now")
+   else
+      set_title(this, "Open games")
+   end
+   relayout(this, browse_layout)
+end
+
+local function browse_search(this)
+   browse_list = {}
+   browse_searching = GCT_NetFindLobbies and GCT_NetFindLobbies("gct_listed", "1") and true or nil
+   browse_show(this)
+end
+
+gct_mp_browse = make_screen("gct_mp_browse", browse_layout, 0, {
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, browse_layout)
+      browse_search(this)
+   end,
+   Update = function(this, fDt)
+      if gIFShellScreenTemplate_fnUpdate then
+         gIFShellScreenTemplate_fnUpdate(this, fDt)
+      end
+      if browse_searching then
+         local found = GCT_NetLobbyResults()
+         if found then
+            browse_searching = nil
+            browse_list = {}
+            for _, g in ipairs(found) do
+               if fits(g) and table.getn(browse_list) < kBrowseRows then
+                  table.insert(browse_list, g)
+               end
+            end
+            browse_show(this)
+         end
+      end
+   end,
+   Input_Accept = function(this)
+      if not accept_ok(this) then
+         return
+      end
+      if this.CurButton == "refresh" then
+         browse_search(this)
+         return
+      end
+      local i = tonumber(string.sub(this.CurButton or "", 2))
+      local g = i and browse_list[i]
+      if g and not join_found(g.lobby, g.name or "the host") then
+         set_title(this, "Could not join (see gct.log)")
+      end
+   end,
+   Input_Back = function(this)
+      ScriptCB_PopScreen()
+   end,
+})
+
+-- Find Match: joins the first open public game that fits the filters (each
+-- "Any" to begin with); with none, hosts a public game and waits for one.
+local find_layout = new_layout("ifs.meta.title", { "mode", "era", "go" })
+local find_state -- nil, "searching"
+
+local function find_settings()
+   local f = GCT_KeepGet("find_filters")
+   if type(f) ~= "table" then
+      f = { mode = "any", era = "any" }
+   end
+   return f
+end
+
+local function find_refresh(this, note)
+   local f = find_settings()
+   set_label(this, "mode", "Mode: " .. (f.mode == "any" and "Any" or kModeNames[f.mode]))
+   set_label(this, "era", "Era: " .. kEraNames[f.era])
+   set_label(this, "go", find_state and "Searching..." or "Find Match")
+   set_title(this, note or "Find Match")
+   relayout(this, find_layout)
+end
+
+-- Nothing open: the host settings open (public, the mode filter's mode) so
+-- the player picks how to host; see opts above.
+local function find_host()
+   local f = find_settings()
+   local s = settings()
+   if f.mode ~= "any" then
+      s.mode = f.mode
+   end
+   s.privacy = "public"
+   GCT_KeepSet("host_settings", s)
+   opts_from_find = true
+   log("Find Match: nothing open; offering to host")
+   push(gct_mp_opts)
+   return true
+end
+
+gct_mp_find = make_screen("gct_mp_find", find_layout, 0, {
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, find_layout)
+      find_state = nil
+      find_refresh(this)
+   end,
+   Update = function(this, fDt)
+      if gIFShellScreenTemplate_fnUpdate then
+         gIFShellScreenTemplate_fnUpdate(this, fDt)
+      end
+      if find_state ~= "searching" then
+         return
+      end
+      local found = GCT_NetLobbyResults()
+      if not found then
+         return
+      end
+      find_state = nil
+      local f = find_settings()
+      local best
+      for _, g in ipairs(found) do
+         -- The fullest game that fits (so players gather in fewer games).
+         if fits(g, f.mode, f.era) and (not best or (g.members or 0) > (best.members or 0)) then
+            best = g
+         end
+      end
+      if best then
+         log("Find Match: joining " .. safe_text(best.name, 24))
+         if not join_found(best.lobby, best.name or "the host") then
+            find_refresh(this, "Could not join (see gct.log)")
+         end
+      elseif not find_host() then
+         find_refresh(this, "Could not host (see gct.log)")
+      end
+   end,
+   Input_Accept = function(this)
+      if not accept_ok(this) then
+         return
+      end
+      local f = find_settings()
+      if this.CurButton == "mode" then
+         f.mode = next_in(kFindModes, f.mode)
+      elseif this.CurButton == "era" then
+         f.era = next_in(kEras, f.era)
+      elseif this.CurButton == "go" and not find_state then
+         if GCT_NetFindLobbies and GCT_NetFindLobbies("gct_listed", "1") then
+            find_state = "searching"
+         else
+            find_refresh(this, "Searching is not available (see gct.log)")
+            return
+         end
+      end
+      GCT_KeepSet("find_filters", f)
+      find_refresh(this)
+   end,
+   Input_Back = function(this)
+      find_state = nil
+      ScriptCB_PopScreen()
+   end,
+})
+
+-- Join with a code: type it (8 characters; case, spaces and dashes do not
+-- matter), then the game with that code's hash is found and joined.
+local code_layout = new_layout("ifs.meta.title", { "join" })
+local code_state -- nil, "searching"
+local code_typed = ""
+
+local function code_refresh(this, note)
+   set_label(this, "join", code_state and "Looking..." or "Join")
+   set_title(this, note or "Type the join code, then Join")
+   relayout(this, code_layout)
+end
+
+local function code_search(this)
+   if code_state then
+      return
+   end
+   local typed = (this.box and IFEditbox_fnGetString and IFEditbox_fnGetString(this.box)) or code_typed
+   code_typed = typed or ""
+   local clean = string.gsub(string.upper(code_typed), "[^%w]", "")
+   if string.len(clean) ~= 8 then
+      code_refresh(this, "A join code has 8 letters and numbers")
+      return
+   end
+   if GCT_NetFindLobbies and GCT_NetFindLobbies("gct_code", GCT_NetCodeHash(clean)) then
+      code_state = "searching"
+      code_refresh(this)
+   else
+      code_refresh(this, "Searching is not available (see gct.log)")
+   end
+end
+
+gct_mp_code = make_screen("gct_mp_code", code_layout, 0, {
+   box = (NewEditbox and NewEditbox({ ScreenRelativeX = 0.5, ScreenRelativeY = 0.4, width = 300, height = 40,
+                                      font = "gamefont_medium", MaxChars = 12, string = "" })) or nil,
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, code_layout)
+      code_state = nil
+      code_typed = ""
+      if this.box and IFEditbox_fnSetString then
+         IFEditbox_fnSetString(this.box, "")
+         if IFEditbox_fnHilight then
+            IFEditbox_fnHilight(this.box, 1)
+         end
+      end
+      code_refresh(this)
+   end,
+   Update = function(this, fDt)
+      if gIFShellScreenTemplate_fnUpdate then
+         gIFShellScreenTemplate_fnUpdate(this, fDt)
+      end
+      if code_state ~= "searching" then
+         return
+      end
+      local found = GCT_NetLobbyResults()
+      if not found then
+         return
+      end
+      code_state = nil
+      local g = found[1]
+      if g and fits(g) then
+         if not join_found(g.lobby, g.name or "the host", code_typed) then
+            code_refresh(this, "Could not join (see gct.log)")
+         end
+      else
+         code_refresh(this, "No open game has that code")
+      end
+   end,
+   -- Typing goes to the code box, the way the stock join-by-IP box works.
+   Input_KeyDown = function(this, key)
+      if key == 10 or key == 13 then
+         code_search(this)
+      elseif this.box and IFEditbox_fnAddChar then
+         IFEditbox_fnAddChar(this.box, key)
+      end
+   end,
+   Input_Accept = function(this)
+      if not accept_ok(this) then
+         return
+      end
+      if this.CurButton == "join" then
+         code_search(this)
+      end
+   end,
+   Input_Back = function(this)
+      code_state = nil
+      ScriptCB_PopScreen()
+   end,
+})
+
+gct_mp_online = make_screen("gct_mp_online", hub_layout, 0, {
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, hub_layout)
+      -- The last game joined as a player (kept on disk, so after a crash too).
+      local last = GCT_NetLastGame and GCT_NetLastGame()
+      this.last_game = last
+      this.buttons.rejoin.hidden = not last
+      if last then
+         if last.name ~= "" and last.name == safe_text(GCT_NetName(GCT_NetSelf()), 24) then
+            set_label(this, "rejoin", "Rejoin your last game")
+         else
+            set_label(this, "rejoin", "Rejoin " .. safe_text(last.name ~= "" and last.name or "the host", 20) .. "'s game")
+         end
+      end
+      set_label(this, "find", "Find Match")
+      set_label(this, "browse", "Browse games")
+      set_label(this, "code", "Join with a code")
+      set_label(this, "friend", "Join a friend")
+      set_label(this, "host", "Host a game")
+      set_title(this, "Online Galactic Conquest")
+      relayout(this, hub_layout)
+   end,
+   Input_Accept = function(this)
+      if not accept_ok(this) then
+         return
+      end
+      if GCT_NetIsHost() or room_host then
+         open_room() -- already in an online game
+         return
+      end
+      if this.CurButton == "host" then
+         push(gct_mp_opts)
+      elseif this.CurButton == "friend" then
+         push(gct_mp_friends)
+      elseif this.CurButton == "browse" then
+         push(gct_mp_browse)
+      elseif this.CurButton == "find" then
+         push(gct_mp_find)
+      elseif this.CurButton == "code" then
+         push(gct_mp_code)
+      elseif this.CurButton == "rejoin" and this.last_game then
+         local last = this.last_game
+         log("rejoining " .. safe_text(last.name, 24) .. "'s game")
+         set_title(this, "Looking for the game...")
+         gct_online_rejoin(last)
+      end
+   end,
+   Input_Back = function(this)
+      ScriptCB_PopScreen()
+   end,
+})
+
+-- ---- Messages ---------------------------------------------------------------------
+
+-- Host, code-only game: players who joined and have not given the code yet
+-- (ID -> frames waited). They are disconnected after about 10 seconds.
+local code_waiting = {}
+local code_kicked = {} -- disconnected for the code (no "left" notice for them)
+
+local shell_on_message = gct_on_gc_message
+function gct_on_gc_message(from, m)
+   if type(m) == "table" and m.kind == "code" then
+      if GCT_NetIsHost() and code_waiting[from] then
+         code_waiting[from] = nil
+         if type(m.code) == "string" and GCT_NetSameCode(m.code, GCT_KeepGet("join_code") or "") then
+            log(GCT_NetName(from) .. " gave the right join code")
+         else
+            log(GCT_NetName(from) .. " gave a wrong join code; disconnected")
+            code_kicked[from] = true
+            GCT_NetKick(from)
+         end
+      end
+      return
+   elseif type(m) == "table" and m.kind == "room" then
+      if not GCT_NetIsHost() and (room_host == nil or room_host == from) and type(m.players) == "table" then
+         room_host = from
+         local players = {}
+         for i = 1, math.min(table.getn(m.players), 16) do
+            local p = m.players[i]
+            if type(p) == "table" and type(p.id) == "string" then
+               table.insert(players, { id = p.id, name = safe_text(p.name, 24),
+                                       side = (p.side == "host") and "host" or "other" })
+            end
+         end
+         gct_room = { mode = (m.mode == "versus") and "versus" or "coop", started = m.started and true or nil,
+                      players = players }
+         room_note = ""
+      end
+      return
+   elseif type(m) == "table" and m.kind == "room_side" then
+      -- Host: a player picks a side in the waiting room (versus, before the
+      -- galaxy has started).
+      if GCT_NetIsHost() and settings().mode == "versus" and not room_started and
+         (m.side == "host" or m.side == "other") then
+         local picks = GCT_KeepGet("team_picks") or {}
+         picks[from] = m.side
+         GCT_KeepSet("team_picks", picks)
+         log(GCT_NetName(from) .. " picked the " .. (m.side == "host" and "host's" or "other") .. " side")
+      end
+      return
+   end
+   if shell_on_message then
+      return shell_on_message(from, m)
+   end
+end
+
+local shell_on_net = gct_on_net_event
+local left_turn -- player: the turn state when the host left (seats, sides)
+function gct_on_net_event(kind, peer, text)
+   if not GCT_NetIsHost() and kind == "left" then
+      left_turn = GCT_KeepGet("turn") -- the shell clears it below
+   end
+   if shell_on_net then
+      shell_on_net(kind, peer, text)
+   end
+   if GCT_NetIsHost() and kind == "joined" and settings().privacy == "code" and GCT_KeepGet("join_code") then
+      code_waiting[peer] = 0
+   elseif GCT_NetIsHost() and kind == "left" then
+      local kicked = code_kicked[peer]
+      code_waiting[peer] = nil
+      code_kicked[peer] = nil
+      if not kicked and gct_online_player_left then
+         gct_online_player_left(peer, false)
+      end
+   elseif not GCT_NetIsHost() and kind == "joined" then
+      room_host = peer
+      room_note = "Connected. Waiting for the host..."
+      if GCT_NetRememberGame and GCT_NetLobbyId() ~= "" then
+         GCT_NetRememberGame(GCT_NetLobbyId(), safe_text(GCT_NetName(peer), 24), join_code_pending)
+      end
+      if join_code_pending then
+         GCT_GcSend(peer, { kind = "code", code = join_code_pending })
+         join_code_sent = true
+         join_code_pending = nil
+      end
+   elseif not GCT_NetIsHost() and kind == "left" and (peer == room_host or room_host == nil) then
+      local wrong_code = join_code_sent and not gct_room
+      room_note = wrong_code and "Wrong code, or the game closed." or "The host left the game."
+      room_closed = true
+      join_code_sent = nil
+      gct_room = nil
+      room_host = nil
+      if gct_online_player_left then
+         gct_online_player_left(peer, true, wrong_code)
+      end
+   end
+end
+
+-- ---- The button on the Galactic Conquest page ----------------------------------
+-- The PC game's Galactic Conquest page (Single Player) is a list of buttons
+-- like the stock console menus, so the new button goes at the end of it. (The
+-- PC multiplayer screen is the tabbed server browser, with no button list.)
+
+-- The host picking the galaxy (Start in the waiting room): the page shows
+-- only the galaxies and Load (no online button). In versus it also offers the
+-- game's own even splits (the two-player split-screen setups: each side with
+-- about half the planets and a fleet at its capital), beside the stock ones
+-- where the host's side starts ahead.
+-- The host's side in an even split: the setup's first faction (Rebels,
+-- Republic), its second (Empire, CIS), or chosen at random.
+local kEven = {
+   gct_even_gcw = { short = "GCW", sides = { "Rebels", "Empire" }, start = "ifs_freeform_start_gcw" },
+   gct_even_cw = { short = "CW", sides = { "Republic", "CIS" }, start = "ifs_freeform_start_cw" },
+}
+local kSides = { "first", "second", "random" }
+local kSideNames = { first = "Rebels/Republic", second = "Empire/CIS", random = "random" }
+local kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_even_side", "gct_online" }
+
+local function even_side()
+   local s = GCT_KeepGet("even_side")
+   if s == "second" or s == "random" then
+      return s
+   end
+   return "first"
+end
+
+-- The page's buttons are a fixed width: labels stay within about 24
+-- characters, like the stock galaxy names.
+local function even_label(tag)
+   local e = kEven[tag]
+   local side = even_side()
+   local you = (side == "random") and "random" or e.sides[(side == "second") and 2 or 1]
+   return e.short .. " even split: " .. you
+end
+
+local function set_own_labels(this)
+   local b = this.buttons
+   for tag, _ in pairs(kEven) do
+      if b[tag] then
+         RoundIFButtonLabel_fnSetUString(b[tag], U(even_label(tag)))
+      end
+   end
+   if b.gct_even_side then
+      RoundIFButtonLabel_fnSetUString(b.gct_even_side, U("Side: " .. kSideNames[even_side()]))
+   end
+   if b.gct_online then
+      RoundIFButtonLabel_fnSetUString(b.gct_online, U("Online Galactic Conquest"))
+   end
+end
+
+local function choosing_galaxy()
+   return room_started and GCT_NetIsHost() and true or false
+end
+
+-- Sets which of the page's buttons show; the page's own refresh does the rest.
+local function gc_page_flags(this)
+   local b = this.buttons
+   local choosing = choosing_galaxy()
+   local even = choosing and settings().mode == "versus"
+   if b.gct_online then
+      b.gct_online.hidden = choosing or nil
+   end
+   for tag, _ in pairs(kEven) do
+      if b[tag] then
+         b[tag].hidden = (not even) or nil
+      end
+   end
+   if b.gct_even_side then
+      b.gct_even_side.hidden = (not even) or nil
+   end
+   -- Load stays: a saved game can be continued online.
+end
+
+local function gc_page_refresh(this)
+   gc_page_flags(this)
+   this.CurButton = ShowHideVerticalButtons(this.buttons, ifs_sp_gc_vbutton_layout) or this.CurButton
+   SetCurButton(this.CurButton)
+end
+gct_gc_page_refresh = gc_page_refresh
+
+local function add_gc_button()
+
+   local screen, layout = ifs_sp_gc_main, ifs_sp_gc_vbutton_layout
+   if type(screen) ~= "table" or type(screen.buttons) ~= "table" or type(layout) ~= "table" or
+      type(layout.buttonlist) ~= "table" then
+      log("the Galactic Conquest page was not found; no online button there")
+      return
+   end
+   if screen.buttons.gct_online then
+      return
+   end
+   -- Built by the stock helper on a scratch container (so they look like the
+   -- others), then created under the page's buttons by name.
+   local list = {}
+   for i = 1, table.getn(kOwnButtons) do
+      list[i] = { tag = kOwnButtons[i], string = "ifs.meta.title" }
+   end
+   local scratch = {}
+   AddVerticalButtons(scratch, { width = layout.width, font = layout.font, ySpacing = layout.ySpacing,
+                                 flashy = layout.flashy, nocreatebackground = layout.nocreatebackground,
+                                 buttonlist = list })
+   for i = 1, table.getn(kOwnButtons) do
+      local tag = kOwnButtons[i]
+      local button = scratch[tag]
+      if type(button) ~= "table" then
+         log("could not build the online buttons")
+         return
+      end
+      screen.buttons[tag] = button
+      AddIFObjContainer(button, "ifs_sp_gc_main.buttons." .. tag)
+      table.insert(layout.buttonlist, { tag = tag, string = "ifs.meta.title" })
+   end
+   set_own_labels(screen)
+   gc_page_flags(screen)
+
+   local stock_vis = ifs_sp_gc_fnUpdateButtonVis
+   if type(stock_vis) == "function" then
+      ifs_sp_gc_fnUpdateButtonVis = function(this)
+         gc_page_flags(this)
+         return stock_vis(this)
+      end
+   end
+
+   local stock_accept = screen.Input_Accept
+   screen.Input_Accept = function(this, a, b)
+      if this.CurButton == "gct_online" then
+         if accept_ok(this) then
+            push(gct_mp_online)
+         end
+         return
+      end
+      if this.CurButton == "gct_even_side" then
+         if accept_ok(this) then
+            GCT_KeepSet("even_side", next_in(kSides, even_side()))
+            set_own_labels(this)
+            gc_page_refresh(this)
+            this.CurButton = "gct_even_side"
+            SetCurButton("gct_even_side")
+         end
+         return
+      end
+      local even = kEven[this.CurButton]
+      if even then
+         -- The page's own path for its first galaxy, with that galaxy's setup
+         -- swapped for the even split for this one press.
+         local setup = _G[even.start]
+         if type(setup) ~= "function" then
+            log("the even split " .. even.start .. " is not in this game")
+            return
+         end
+         local side = even_side()
+         if side == "random" then
+            side = (math.random(2) == 2) and "second" or "first"
+         end
+         log("the host picks an even split (" .. even.start .. "), playing the " ..
+             even.sides[(side == "second") and 2 or 1])
+         local stock_first = ifs_freeform_start_all
+         ifs_freeform_start_all = function(main)
+            setup(main)
+            if side == "second" and ifs_freeform_controllers then
+               -- The game's own controller setup again, this machine's
+               -- controller on the second side (the planets stay as they are).
+               ifs_freeform_controllers(main, { [0] = 2, [1] = 1, [2] = 2, [3] = 1 })
+            end
+         end
+         this.CurButton = "1"
+         local ok, err = pcall(stock_accept, this, a, b)
+         ifs_freeform_start_all = stock_first
+         if not ok then
+            log("starting the even split failed: " .. tostring(err))
+         end
+         return
+      end
+      return stock_accept(this, a, b)
+   end
+   log("Online Galactic Conquest button added to the Galactic Conquest page")
+end
+
+add_gc_button()
+
+-- ---- Host: lobby values, code checks, Find Match --------------------------------
+gct_published = gct_published or {} -- lobby values as last set
+local host_ticks = 0
+local fm_searching
+
+local function current_era()
+   local m = ifs_freeform_main
+   local code = ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_freeform_main") and
+                type(m) == "table" and type(m.teamCode) == "table" and m.teamCode[1]
+   if code == "all" or code == "imp" then
+      return "gcw"
+   elseif code == "rep" or code == "cis" then
+      return "cw"
+   end
+   return "any"
+end
+
+local function host_publish()
+   local s = settings()
+   local seats = GCT_KeepGet("seats") or { GCT_NetSelf() }
+   local playing = room_started or (ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_freeform_main"))
+   local code = s.privacy == "code" and GCT_KeepGet("join_code")
+   local values = {
+      gct_mode = s.mode,
+      gct_name = safe_text(GCT_NetName(GCT_NetSelf()), 24),
+      gct_listed = (s.privacy == "public" and not s.unlisted) and "1" or "0",
+      gct_from = GCT_KeepGet("takeover_from") or "",
+      gct_code = code and GCT_NetCodeHash(code) or "",
+      gct_state = playing and "playing" or "room",
+      gct_era = current_era(),
+      gct_fm = s.fm and "1" or "0",
+      gct_open = tostring(math.max(0, (s.players or 4) - table.getn(seats))),
+   }
+   for k, v in pairs(values) do
+      if gct_published[k] ~= v and GCT_NetSetLobbyData(k, v) then
+         gct_published[k] = v
+      end
+   end
+end
+
+-- Steam lobby IDs as strings (too big for Lua numbers): the smaller one.
+local function lobby_less(a, b)
+   if string.len(a) ~= string.len(b) then
+      return string.len(a) < string.len(b)
+   end
+   return a < b
+end
+
+-- Two players who both found nothing each host a Find Match game. While
+-- alone in one, look for another waiting Find Match game of the same mode;
+-- the one with the larger lobby ID moves to the other.
+local function host_find_match()
+   local s = settings()
+   local seats = GCT_KeepGet("seats") or { GCT_NetSelf() }
+   if not s.fm or room_started or table.getn(seats) > 1 then
+      fm_searching = nil
+      return
+   end
+   if fm_searching then
+      local found = GCT_NetLobbyResults()
+      if not found then
+         return
+      end
+      fm_searching = nil
+      local mine = GCT_NetLobbyId()
+      for _, g in ipairs(found) do
+         if g.lobby ~= mine and mine ~= "" and fits(g, s.mode) and (g.members or 0) >= 1 and
+            g.state == "room" and lobby_less(g.lobby, mine) then
+            log("Find Match: another player is waiting in " .. safe_text(g.name, 24) .. "; moving there")
+            GCT_NetLeave()
+            gct_room = nil
+            room_host = nil
+            room_closed = nil
+            room_note = "Connecting to " .. safe_text(g.name, 24) .. "..."
+            GCT_NetJoin(g.lobby)
+            return
+         end
+      end
+   elseif math.mod(host_ticks, 50) == 0 then
+      fm_searching = GCT_NetFindLobbies("gct_listed", "1", "gct_fm", "1") and true or nil
+   end
+end
+
+local function host_frame()
+   host_ticks = host_ticks + 1
+   if math.mod(host_ticks, 30) == 1 then
+      host_publish()
+   end
+   for peer, waited in pairs(code_waiting) do
+      if waited >= 100 then
+         code_waiting[peer] = nil
+         log(GCT_NetName(peer) .. " gave no join code; disconnected")
+         code_kicked[peer] = true
+         GCT_NetKick(peer)
+      else
+         code_waiting[peer] = waited + 1
+      end
+   end
+   host_find_match()
+end
+
+-- ---- Popups: the waiting sign and notices -----------------------------------------
+-- The game's own popups draw over whatever screen is up (a line on the galaxy
+-- screen did not show while the battle screens were on top of it).
+
+-- This shell opened after a battle (the battle's state is still kept): no
+-- waiting sign here, the host's galaxy comes back by itself.
+local after_battle_env = GCT_KeepGet("battle_live") ~= nil
+local busy_shown
+
+local function popup_open()
+   return ScriptCB_IsPopupOpen and ScriptCB_IsPopupOpen() and true or false
+end
+
+-- A player waiting for the host to load the battle sees the game's busy popup
+-- (no Cancel) from the host's "battle coming" until the battle loads.
+local busy_text
+local function show_wait(text)
+   if type(Popup_Busy) ~= "table" then
+      return
+   end
+   if text == true then
+      text = "Waiting for the host to load the battle..."
+   elseif not text then
+      text = nil
+   end
+   if busy_text and not Popup_Busy.Open then
+      -- Closed by something else (the game's own screens use this popup too):
+      -- open it again.
+      log("waiting sign: closed by the game; opening it again")
+      busy_text = nil
+      busy_shown = nil
+      Popup_Busy.bNoCancel = nil
+   end
+   if text == busy_text then
+      return
+   end
+   if text and not busy_text then
+      if popup_open() then
+         if not Popup_Busy.gct_held then
+            Popup_Busy.gct_held = true
+            log("waiting sign: held back by another popup")
+         end
+         return -- another popup first; tried again next frame
+      end
+      Popup_Busy.gct_held = nil
+      log("waiting sign: " .. text)
+      Popup_Busy.fnCheckDone = function() return 0 end
+      Popup_Busy.fnOnSuccess = function() end
+      Popup_Busy.fnOnFail = function() end
+      Popup_Busy.fnOnCancel = function() end
+      Popup_Busy.bNoCancel = 1
+      Popup_Busy:fnActivate(1)
+      busy_shown = true
+   elseif not text then
+      Popup_Busy.gct_held = nil
+      log("waiting sign: off")
+      Popup_Busy:fnActivate(nil)
+      Popup_Busy.bNoCancel = nil
+      busy_shown = nil
+   end
+   busy_text = text
+   if text and Popup_Busy.title then
+      IFText_fnSetUString(Popup_Busy.title, U(text))
+   end
+end
+
+-- Notices (a player left, the host left), one at a time in the game's OK
+-- popup; `after` runs when OK is pressed.
+local notices = {}
+local function notice(text, after)
+   table.insert(notices, { text = text, after = after })
+   log("notice: " .. text)
+end
+
+local function show_notices()
+   if table.getn(notices) == 0 or type(Popup_Ok) ~= "table" or busy_shown or popup_open() then
+      return
+   end
+   local n = table.remove(notices, 1)
+   if n.yesno and type(Popup_YesNo) == "table" then
+      Popup_YesNo.fnDone = function(yes)
+         Popup_YesNo.fnDone = nil
+         if yes then
+            n.after()
+         elseif n.no then
+            n.no()
+         end
+      end
+      Popup_YesNo:fnActivate(1)
+      if gPopup_fnSetTitleUStr then
+         gPopup_fnSetTitleUStr(Popup_YesNo, U(n.text))
+      end
+      return
+   end
+   Popup_Ok.fnDone = function()
+      Popup_Ok.fnDone = nil
+      if n.after then
+         n.after()
+      end
+   end
+   Popup_Ok:fnActivate(1)
+   if gPopup_fnSetTitleUStr then
+      gPopup_fnSetTitleUStr(Popup_Ok, U(n.text))
+   end
+end
+
+local host_gone -- player: the host left; nothing to wait for
+
+-- Back to the main menu from a galaxy whose host has gone: the end of the
+-- stock Galactic Conquest Quit (the galaxy, campaign and battle set-up
+-- cleared, then the menus).
+local function back_to_menu()
+   GCT_NetLeave()
+   if ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_freeform_main") then
+      log("the host left: back to the menu")
+      ScriptCB_ClearCampaignState()
+      ScriptCB_ClearMetagameState()
+      ScriptCB_ClearMissionSetup()
+      ScriptCB_SetGameRules("instantaction")
+      SetState("shell")
+   end
+end
+
+gct_online_notice = notice
+
+-- ---- When the host leaves the galaxy: a player takes over -------------------------
+-- The next player in the seat order (the first to join after the host) is
+-- asked to host. Their galaxy is the host's (every player has it), so they
+-- open a new game from it, marked with the old game's lobby (gct_from), with
+-- the same join code if there was one, and everyone keeps their side. The
+-- other players look for that game for up to a minute and join it; the old
+-- host finds it with Rejoin.
+
+-- (In a function of its own: the file has used up the main chunk's locals.)
+local handoff = (function()
+local H = {}
+-- Looking for the game that took over from `from` (a lobby ID), every 3 s.
+local follow
+local function follow_start(from, limit, found, none)
+   follow = { from = from, ticks = 0, limit = limit, found = found, none = none }
+end
+
+local function follow_frame()
+   local f = follow
+   if not f then
+      return
+   end
+   f.ticks = f.ticks + 1
+   if f.searching then
+      local list = GCT_NetLobbyResults()
+      if list then
+         f.searching = nil
+         for _, g in ipairs(list) do
+            if type(g) == "table" and g.from == f.from and type(g.lobby) == "string" and g.lobby ~= f.from then
+               follow = nil
+               f.found(g)
+               return
+            end
+         end
+      end
+   elseif math.mod(f.ticks, 30) == 1 then
+      f.searching = GCT_NetFindLobbies and GCT_NetFindLobbies("gct_from", f.from) and true or nil
+   end
+   if f.ticks >= f.limit then
+      follow = nil
+      f.none()
+   end
+end
+
+-- Joins without opening the waiting room (the galaxy reloads when the host
+-- sends it).
+local function join_quiet(lobby, label, code)
+   gct_room = nil
+   room_host = nil
+   room_closed = nil
+   join_code_sent = nil
+   join_code_pending = code
+   host_gone = nil
+   log("joining " .. safe_text(label, 24) .. "'s game")
+   return GCT_NetJoin(lobby)
+end
+
+-- The hub's Rejoin: the game that took over from the last one if there is
+-- one, else the last game itself.
+function gct_online_rejoin(last)
+   local code = (last.code ~= "") and last.code or nil
+   follow_start(last.lobby, 40, function(g)
+      log("rejoin: " .. safe_text(g.name, 24) .. " took over that game")
+      join_found(g.lobby, g.name or "the host", code)
+   end, function()
+      join_found(last.lobby, last.name ~= "" and last.name or "the host", code)
+   end)
+end
+
+local function last_lobby()
+   local last = GCT_NetLastGame and GCT_NetLastGame()
+   return last and last.lobby, last and (last.code ~= "") and last.code or nil
+end
+
+-- This player hosts the galaxy as it is now.
+local function take_over(t, from, code)
+   GCT_NetLeave()
+   local seats = (t and type(t.seats) == "table") and t.seats or {}
+   local s = { mode = (t and t.mode == "versus") and "versus" or "coop",
+               privacy = code and "code" or "public", unlisted = true,
+               players = math.min(8, math.max(4, table.getn(seats))), afk = 180 }
+   GCT_KeepSet("host_settings", s)
+   GCT_KeepSet("join_code", code)
+   GCT_KeepSet("takeover_from", from)
+   GCT_KeepSet("seats", nil)
+   GCT_KeepSet("teams", (t and type(t.teams) == "table") and t.teams or nil) -- everyone keeps their side
+   GCT_KeepSet("team_picks", nil)
+   GCT_KeepSet("turn", nil)
+   GCT_KeepSet("battle_live", nil)
+   GCT_KeepSet("battle_soon", nil)
+   if not GCT_NetHost(s.privacy, s.players) then
+      log("take over: could not host (see the Net: lines)")
+      notice("Could not open the game (see gct.log). Back to the menu.", back_to_menu)
+      return
+   end
+   log("took over as host (" .. s.mode .. ") from lobby " .. from)
+   if GCT_NetRememberGame and GCT_NetLobbyId() ~= "" then
+      GCT_NetRememberGame(GCT_NetLobbyId(), safe_text(GCT_NetName(GCT_NetSelf()), 24), code)
+   end
+   -- Reopen the galaxy as its host (it goes to the others when they join).
+   ifs_freeform_main:SaveState()
+   SetState("shell")
+end
+
+local function host_left_galaxy(peer, t)
+   local from, code = last_lobby()
+   local next_id
+   if t and type(t.seats) == "table" then
+      for i = 1, table.getn(t.seats) do
+         if not next_id and t.seats[i] ~= peer then
+            next_id = t.seats[i]
+         end
+      end
+   end
+   if not from or not next_id then
+      notice("The host left the game. Back to the menu.", back_to_menu)
+   elseif next_id == GCT_NetSelf() then
+      table.insert(notices, { yesno = true,
+         text = "The host left. Host the game so everyone can carry on?",
+         after = function() take_over(t, from, code) end,
+         no = function()
+            log("did not take over")
+            back_to_menu()
+         end })
+      log("notice: asked to take over")
+   else
+      local name = safe_text((t.names and t.names[next_id]) or GCT_NetName(next_id), 20)
+      H.wait = "The host left. Waiting for " .. name .. " to host..."
+      follow_start(from, 600, function(g)
+         H.wait = nil
+         join_quiet(g.lobby, g.name or name, code)
+      end, function()
+         H.wait = nil
+         notice("No one took over the game. Back to the menu.", back_to_menu)
+      end)
+   end
+end
+
+-- Players who left during a battle (recorded by mission.lua), and a host who
+-- left during one: shown once the galaxy is back.
+local battle_left = GCT_KeepGet("battle_left")
+GCT_KeepSet("battle_left", nil)
+if type(battle_left) == "table" then
+   for i = 1, math.min(8, table.getn(battle_left)) do
+      if type(battle_left[i]) == "string" then
+         notice(safe_text(battle_left[i], 24) .. " left during the battle.")
+      end
+   end
+end
+local host_left_battle = not GCT_NetIsHost() and GCT_KeepGet("host_left_battle")
+GCT_KeepSet("host_left_battle", nil)
+local hlb_ticks = 0
+local function host_left_battle_frame()
+   if type(host_left_battle) ~= "table" then
+      return
+   end
+   hlb_ticks = hlb_ticks + 1
+   local in_galaxy = ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_freeform_main")
+   if in_galaxy and not popup_open() then
+      local h = host_left_battle
+      host_left_battle = nil
+      host_gone = true
+      GCT_KeepSet("turn", nil)
+      if GCT_BattleIgnoreResult then
+         GCT_BattleIgnoreResult(false)
+      end
+      log("the host left during the battle")
+      notice("The host left during the battle.")
+      host_left_galaxy(h.peer, h.turn)
+   elseif hlb_ticks > 300 and not in_galaxy then
+      host_left_battle = nil
+      notice("The host left during the battle.")
+   end
+end
+
+H.left_galaxy = host_left_galaxy
+H.frame = function()
+   host_left_battle_frame()
+   follow_frame()
+end
+return H
+end)()
+
+-- Someone left. A player: the host left, so the galaxy (where the turn may be
+-- locked to the host) goes back to the menu, and the waiting room back to the
+-- hub. The host: a player left; they can join again.
+function gct_online_player_left(peer, was_host, wrong_code)
+   local in_galaxy = ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_freeform_main")
+   local in_room = ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("gct_mp_room")
+   if was_host then
+      host_gone = true
+      show_wait(false)
+      if in_galaxy then
+         handoff.left_galaxy(peer, left_turn)
+      elseif in_room then
+         ScriptCB_PopScreen("gct_mp_online")
+         notice(wrong_code and "Wrong join code, or the game closed." or "The host left the game.")
+      end
+   elseif in_galaxy or in_room then
+      notice(safe_text(GCT_NetName(peer), 24) .. " left the game. They can join again.")
+   end
+end
+
+local shell_on_frame = gct_on_frame
+function gct_on_frame()
+   if shell_on_frame then
+      shell_on_frame()
+   end
+   if GCT_NetIsHost() then
+      host_frame()
+   end
+   if after_battle_env and not GCT_KeepGet("battle_live") then
+      after_battle_env = false -- the host's galaxy is here (it can arrive as this galaxy opens)
+   end
+   -- The battle wait shows in the galaxy's player text (shell.lua), not in
+   -- a popup: with a popup open the game never loaded the battle.
+   local waiting = not GCT_NetIsHost() and not after_battle_env and not host_gone and
+                   (GCT_KeepGet("battle_soon") or GCT_KeepGet("battle_live")) and
+                   ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_freeform_main") and true or false
+   if waiting ~= (handoff.was_waiting or false) then
+      handoff.was_waiting = waiting
+      if gct_refresh_player_text then
+         gct_refresh_player_text()
+      end
+   end
+   handoff.frame()
+   show_wait(handoff.wait)
+   show_notices()
+end

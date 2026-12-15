@@ -1,0 +1,39 @@
+#pragma once
+
+// Battle handoff (Phase 6): lets the Lua scripts read the multiplayer session
+// this machine hosts and point the game's own invite path at the host's one.
+
+struct lua_State;
+
+// Checks that the session globals are where this .exe's code reads them.
+// Call once after g_exe_base is set. Returns false (and logs) if not.
+bool battle_init();
+void battle_register(lua_State* L);
+
+// True while a player's game should read "no battle result" (-1): set by Lua
+// before a player joins an online battle, cleared when its galaxy is back.
+bool battle_ignore_result();
+
+// The battle result the game had while results were ignored (players).
+void battle_note_real_result(float winner);
+
+// True while the host's own "start now" in the wait before a battle is off.
+bool battle_hold_pregame();
+
+// A surrender's result for the galaxy (1 or 2), or 0 for none.
+int battle_forced_result();
+
+// True if the side select's accept calls SpawnDisplay::GetTeamSelection
+// where the mod expects (checked before hooking it).
+bool battle_side_select_found();
+
+// This machine's faction's team in the current battle (1 or 2), or 0 if not
+// known. The side select's choice is turned into it (see hooks.cpp).
+int battle_want_team();
+
+// Co-op GC battle: the team every player's start team is (1 or 2), else 0.
+int battle_start_team();
+
+// Every frame: in a co-op GC battle, writes the team as every player's start
+// team (if the field was found). Nothing otherwise.
+void battle_apply_start_team();
