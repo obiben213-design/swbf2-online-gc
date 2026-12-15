@@ -135,6 +135,40 @@ int __cdecl GCT_BattleSession(lua_State* L)
    return 1;
 }
 
+// GCT_BattlePrepareJoin(): what a joining machine needs before it joins a
+// battle from the server list (as GCT_BattleJoin does for the invite path).
+int __cdecl GCT_BattlePrepareJoin(lua_State* /*L*/)
+{
+   prepare_turret_pool();
+   return 0;
+}
+
+static bool g_galaxy_ready = false;
+
+// GCT_BattleGalaxyState(): the game's Galaxy lobby state on this machine, for
+// the log: lobby state (3 = a join is pending), the lobby entered (decimal
+// string, nil if none) and the join result (0 = joined). Nothing if the
+// addresses do not check out.
+int __cdecl GCT_BattleGalaxyState(lua_State* L)
+{
+   if (!g_galaxy_ready) return 0;
+   int state, result;
+   uint64_t entered;
+   memcpy(&state, game_ptr<const void*>(addr::netLobbyState), sizeof(state));
+   memcpy(&entered, game_ptr<const void*>(addr::netEnteredLobbyId), sizeof(entered));
+   memcpy(&result, game_ptr<const void*>(addr::netConnectState), sizeof(result));
+   lua::pushnumber(L, (float)state);
+   if (entered) {
+      char text[24];
+      snprintf(text, sizeof(text), "%llu", (unsigned long long)entered);
+      lua::pushstring(L, text);
+   } else {
+      lua::pushnil(L);
+   }
+   lua::pushnumber(L, (float)result);
+   return 3;
+}
+
 // GCT_BattleJoin(id): sets the game's invite target to session `id` (a decimal
 // string from the host). The stock join path then connects to it. Returns true
 // if the id was valid and set.
@@ -603,6 +637,10 @@ bool battle_init()
    g_ready = code_refers_to(addr::NetMatch_GetSessionId, addr::netCreatedLobbyId, 32) &&
              code_refers_to(addr::NetSetup_GetSpecialJoinAddress, addr::NetSetup_mSpecialJoinAddress, 48) &&
              code_refers_to(addr::NetSetup_GetSpecialJoinValid, addr::NetSetup_mSpecialJoinValid, 16);
+   g_galaxy_ready = code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netLobbyState, 64) &&
+                    code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netEnteredLobbyId, 64) &&
+                    code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netConnectState, 64);
+   log_line("Battle lobby state: %s", g_galaxy_ready ? "readable" : "not readable (addresses not found)");
    log_line(g_ready ? "Battle handoff: session addresses check out"
                     : "Battle handoff: session addresses do not match this .exe; battles stay single player");
    // These game functions make several calls before using the globals, so
@@ -661,6 +699,8 @@ void battle_register(lua_State* L)
    lua::set_global_function(L, "GCT_BattleJoin", GCT_BattleJoin);
    lua::set_global_function(L, "GCT_BattleTableHas", GCT_BattleTableHas);
    lua::set_global_function(L, "GCT_BattleTableLog", GCT_BattleTableLog);
+   lua::set_global_function(L, "GCT_BattleGalaxyState", GCT_BattleGalaxyState);
+   lua::set_global_function(L, "GCT_BattlePrepareJoin", GCT_BattlePrepareJoin);
    lua::set_global_function(L, "GCT_BattleReady", GCT_BattleReady);
    lua::set_global_function(L, "GCT_BattleIgnoreResult", GCT_BattleIgnoreResult);
    lua::set_global_function(L, "GCT_BattleSpawnDelay", GCT_BattleSpawnDelay);

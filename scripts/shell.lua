@@ -1021,6 +1021,8 @@ function gct_on_gc_message(from, m)
          end
       elseif m.kind == "battle_ready" then
          gct_battle_note_ready(from)
+      elseif m.kind == "battle_seek" then
+         gct_battle_note_seek(from)
       elseif m.kind == "battle_loaded" or m.kind == "battle_left" or m.kind == "battle_out" then
          -- Sent to a battle that has already ended here; nothing to do.
       else
@@ -1460,10 +1462,24 @@ local function battle_host_tick()
    elseif battle.step == "wait" then
       -- Everyone loads together: wait until each player is in the session.
       ScriptCB_UpdateLobby(nil)
-      local all = true
+      local all, near = true, true
       for _, peer in ipairs(turn_state().seats) do
          if peer ~= GCT_NetSelf() and not battle.ready[peer] then
             all = false
+            if not (battle.seeking and battle.seeking[peer]) then
+               near = false
+            end
+         end
+      end
+      if not all and near then
+         -- Everyone is in the session or looking for it in the server list.
+         -- A game may only be listed once it has started, so after a while
+         -- start it; they join it as players join any running game.
+         battle.near_at = battle.near_at or now()
+         if now() - battle.near_at > 15 then
+            battle_log("players are still looking for the battle in the server list; starting it so it is listed")
+            battle_step("launch")
+            return
          end
       end
       if all then
@@ -1494,9 +1510,11 @@ local function battle_host_tick()
             battle_log("waiting for " .. GCT_NetName(missing) .. "'s game to connect")
             GCT_BattleTableLog()
          end
-      elseif battle_timed_out(30) then
+      elseif not near and battle_timed_out(30) then
          -- A battle never starts without everyone.
          battle_call_off("not every player was in the session after 30 s")
+      elseif battle_timed_out(90) then
+         battle_call_off("not every player found the battle in 90 s")
       end
    elseif battle.step == "launch" then
       -- The players are in the session and load as soon as the host starts.
@@ -1538,36 +1556,72 @@ local function battle_open_lobby()
    battle.told = nil
 end
 
+-- Text from the online list for the log: printable characters, 40 at most.
+function gct_log_text(t)
+   if type(t) ~= "string" then
+      return "?"
+   end
+   t = string.gsub(t, "[^ %w%p]", "")
+   return string.sub(t, 1, 40)
+end
+
+-- Player: (re)starts the server list, as the server browser does.
+local function battle_list_begin()
+   if ScriptCB_CancelSessionList then ScriptCB_CancelSessionList() end
+   if ScriptCB_SetInNetGame then ScriptCB_SetInNetGame(nil) end
+   mpsessionlist_listbox_contents = mpsessionlist_listbox_contents or {}
+   mpsessionlist_serverinfo_contents = mpsessionlist_serverinfo_contents or {}
+   mpsessionlist_playerlist_contents = mpsessionlist_playerlist_contents or {}
+   mpsessionlist_listbox_layout = mpsessionlist_listbox_layout or {}
+   mpsessionlist_listbox_layout.FirstShownIdx = 1
+   mpsessionlist_listbox_layout.SelectedIdx = 1
+   mpsessionlist_listbox_layout.CursorIdx = nil
+   ScriptCB_BeginSessionList()
+   battle.list_began = now()
+end
+
+-- Player: logs (every 2 s) which online lobby this machine's game is in and
+-- whether it is the host's.
+function battle_log_lobby()
+   if not GCT_BattleGalaxyState or (battle.lobby_logged and now() - battle.lobby_logged < 2) then
+      return
+   end
+   battle.lobby_logged = now()
+   local state, entered, result = GCT_BattleGalaxyState()
+   if state == nil then
+      return
+   end
+   local whose = "none"
+   if entered then
+      whose = entered == battle.session and "the host's" or ("NOT the host's (" .. entered .. ")")
+   end
+   battle_log("online lobby: " .. whose .. ", join " .. (state == 3 and "pending" or ("result " .. tostring(result))))
+end
+
 local function battle_join_tick()
    if battle_login_tick("find") then
       return
    end
    if battle.step == "find" then
+      -- Joins from the server list, as the server browser does. (The invite
+      -- path, ScriptCB_BeginJoinSpecial, does not join the session it is
+      -- given: in this game it joins the first game in the online list. Over
+      -- the internet that was always someone else's server, which is why
+      -- players never reached the host; on a home network the host's own
+      -- game happened to be first.)
       ScriptCB_SetAmHost(nil)
       ScriptCB_SetDedicated(nil)
-      if not battle.use_invite and ScriptCB_BeginSessionList and ScriptCB_GetSessionList and ScriptCB_BeginJoin then
-         -- As the server browser joins (the way a player over the internet
-         -- got into a normal match): find the battle in the server list,
-         -- join it, and open the lobby once connected.
-         mpsessionlist_listbox_contents = mpsessionlist_listbox_contents or {}
-         mpsessionlist_serverinfo_contents = mpsessionlist_serverinfo_contents or {}
-         mpsessionlist_playerlist_contents = mpsessionlist_playerlist_contents or {}
-         mpsessionlist_listbox_layout = mpsessionlist_listbox_layout or {}
-         mpsessionlist_listbox_layout.SelectedIdx = 1
-         ScriptCB_BeginSessionList()
-         battle.list_name = battle_session_name(battle.pass)
-         battle.list_checked = nil
-         battle_log("looking for the host's battle in the server list (" .. battle.list_name .. ")")
-         battle_step("listing")
-         return
-      end
-      if not GCT_BattleJoin(battle.session) then
-         battle_fail("bad session from the host")
-         return
-      end
-      ScriptCB_BeginJoinSpecial()
-      battle_step("finding")
+      if GCT_BattlePrepareJoin then GCT_BattlePrepareJoin() end
+      battle_list_begin()
+      battle.list_name = battle_session_name(battle.pass)
+      battle.list_since = battle.list_since or now()
+      battle_log("looking for the host's battle in the server list (" .. battle.list_name .. ")")
+      battle_step("listing")
    elseif battle.step == "listing" then
+      if not battle.told or now() - battle.told >= 2 then
+         battle.told = now()
+         GCT_GcSend(host_id(), { kind = "battle_seek" }) -- still looking; the host waits
+      end
       ScriptCB_UpdateSessionList()
       if not battle.list_checked or now() - battle.list_checked >= 1 then
          battle.list_checked = now()
@@ -1589,12 +1643,22 @@ local function battle_join_tick()
             battle_step("listjoin")
             return
          end
-         if battle_timed_out(20) then
-            battle_log("the host's battle is not in the server list (" .. table.getn(list) ..
-                       " games listed); joining it by its ID instead")
-            if ScriptCB_CancelSessionList then ScriptCB_CancelSessionList() end
-            battle.use_invite = true
-            battle_step("find")
+         local pct = ScriptCB_GetSessionListPercent and ScriptCB_GetSessionListPercent() or 0
+         if not battle.list_logged or now() - battle.list_logged >= 5 then
+            battle.list_logged = now()
+            local names = {}
+            for i = 1, math.min(table.getn(list), 6) do
+               if type(list[i]) == "table" then
+                  table.insert(names, gct_log_text(list[i].namestr))
+               end
+            end
+            battle_log("server list: " .. table.getn(list) .. " game(s), " .. math.floor(pct) .. "% done" ..
+                       (table.getn(names) > 0 and (": " .. table.concat(names, ", ")) or ""))
+         end
+         if now() - battle.list_since > 60 then
+            battle_fail("the host's battle never showed in the server list")
+         elseif pct >= 100 and now() - battle.list_began > 6 then
+            battle_list_begin() -- the list is complete without it: ask again
          end
       end
    elseif battle.step == "listjoin" then
@@ -1602,30 +1666,16 @@ local function battle_join_tick()
       -- connected (1) or has failed (-1).
       ScriptCB_UpdateJoin()
       local done = ScriptCB_IsJoinDone()
+      battle_log_lobby()
       if type(done) == "number" and done > 0.5 then
          if ScriptCB_LaunchJoin then ScriptCB_LaunchJoin() end
          battle_log("connected to the host's battle")
          battle_open_lobby()
-      elseif type(done) == "number" and done < -0.5 then
-         battle_log("joining from the server list failed; joining by the battle's ID instead")
+      elseif (type(done) == "number" and done < -0.5) or battle_timed_out(30) then
+         battle_log(type(done) == "number" and done < -0.5 and "joining from the server list failed; looking again"
+                    or "joining from the server list did not connect in 30 s; looking again")
          if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
-         battle.use_invite = true
          battle_step("find")
-      elseif battle_timed_out(30) then
-         battle_log("joining from the server list did not connect in 30 s; joining by the battle's ID instead")
-         if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
-         battle.use_invite = true
-         battle_step("find")
-      end
-   elseif battle.step == "finding" then
-      ScriptCB_UpdateQuickmatch()
-      if ScriptCB_IsQuickmatchDone() == 1 then
-         battle_prepare_join()
-         ScriptCB_LaunchQuickmatch(battle.pass)
-         battle_log("in the host's session; opening its lobby")
-         battle_open_lobby()
-      elseif battle_timed_out(30) then
-         battle_fail("the host's battle was not found")
       end
    elseif battle.step == "joining" then
       -- In the session: the host may start. Sent again every 2 s until the
@@ -1637,6 +1687,7 @@ local function battle_join_tick()
       ScriptCB_SetGameRules("metagame")
       ScriptCB_UpdateLobby(nil)
       ScriptCB_LaunchLobby()
+      battle_log_lobby()
       if ScriptCB_IsJoinDone and (not battle.state_logged or now() - battle.state_logged >= 5) then
          battle.state_logged = now()
          local d = ScriptCB_IsJoinDone()
@@ -1655,8 +1706,6 @@ local function battle_join_tick()
          end
          if ScriptCB_CancelLobby then ScriptCB_CancelLobby() end
          if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
-         if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end
-         battle.use_invite = nil -- the server list first again
          battle_step("find")
       elseif battle_timed_out(90) then
          battle_fail("joining the host's battle timed out")
@@ -1682,6 +1731,17 @@ function gct_battle_note_ready(from)
    if battle and battle.ready and not battle.ready[from] then
       battle.ready[from] = true
       battle_log(GCT_NetName(from) .. " is in the session")
+   end
+end
+
+-- Host: a player is still looking for the battle in the server list.
+function gct_battle_note_seek(from)
+   if battle and battle.ready and not battle.ready[from] then
+      battle.seeking = battle.seeking or {}
+      if not battle.seeking[from] then
+         battle.seeking[from] = true
+         battle_log(GCT_NetName(from) .. " is looking for the battle in the server list")
+      end
    end
 end
 

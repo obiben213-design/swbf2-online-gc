@@ -107,6 +107,12 @@ constexpr uintptr_t NetSetup_mSpecialJoinAddress = 0x01EF254C; // NetSessionId {
 constexpr uintptr_t NetSetup_mSpecialJoinValid = 0x01EAD929;   // bool (D)
 constexpr uintptr_t NetSetup_GetSpecialJoinAddress = 0x005E7360; // reads the address (D)
 constexpr uintptr_t NetSetup_GetSpecialJoinValid = 0x005E7390;   // reads the flag (D)
+// The Galaxy lobby state on a joining machine (read only, for the log):
+// 3 while a lobby join is pending; the lobby entered and the join result.
+constexpr uintptr_t netLobbyState = 0x01E65040;                // int (D NetSetup.cpp GLOBAL)
+constexpr uintptr_t netEnteredLobbyId = 0x01EE7D40;            // unsigned __int64 (D)
+constexpr uintptr_t netConnectState = 0x01E65034;              // int (D)
+constexpr uintptr_t Galaxy_OnLobbyEntered = 0x005D4DB0;        // writes all three (D gfGalaxy.cpp)
 
 // Respawn time. The Lua SetSpawnDelay functions force 15 s in online games, so
 // the mod calls the spawn manager directly. (D SpawnManager.cpp)
