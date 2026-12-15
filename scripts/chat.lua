@@ -165,12 +165,14 @@ end
 -- ---- On screen, like the battle chat ------------------------------------------------
 -- A few text lines added to each screen where chat works (only the top screen
 -- draws, so each has its own). Galaxy screens: top left. Waiting room: under
--- the player list.
+-- the player list. (The galaxy map only: the troop and bonus screens are
+-- built later by the game, see kScreens.)
 
+-- Only screens that already exist in the game (AddIFScreen done when this
+-- runs). The troop and bonus screens are built the first time they open;
+-- adding lines to them before that closed the game.
 local kScreens = {
    { name = "ifs_freeform_fleet", x = 0.03, y = 0.09 },
-   { name = "ifs_freeform_purchase_unit", x = 0.03, y = 0.09 },
-   { name = "ifs_freeform_purchase_tech", x = 0.03, y = 0.09 },
    { name = "gct_mp_room", x = 0.05, y = 0.53, hint = true },
 }
 local overlays = {} -- screen name -> { lines = { IFText... }, text = { last strings } }

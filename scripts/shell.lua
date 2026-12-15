@@ -1498,6 +1498,15 @@ local function battle_join_tick()
          -- Joining turns Galactic Conquest rules off (the session does not say
          -- it is one); turn them back on for the battle.
          ScriptCB_SetGameRules("metagame")
+         -- Then the lobby, as the game's own joins do (ifs_mp_lobby_quick:
+         -- Enter calls ScriptCB_BeginLobby on the joining player too). Without
+         -- it a player on the host's home network still got in, but one over
+         -- the internet never connected to the host's battle.
+         if ifs_missionselect then
+            ifs_missionselect.bForMP = 1
+         end
+         ScriptCB_BeginLobby()
+         battle_log("in the host's session; opening its lobby")
          battle_step("joining")
          battle.told = nil
       elseif battle_timed_out(30) then
@@ -1517,6 +1526,7 @@ local function battle_join_tick()
          -- The host's battle did not start loading here: join it again.
          battle.retries = (battle.retries or 0) + 1
          battle_log("the battle did not start loading here; joining again (" .. battle.retries .. ")")
+         if ScriptCB_CancelLobby then ScriptCB_CancelLobby() end
          if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end
          battle_step("find")
       elseif battle_timed_out(90) then
