@@ -1122,6 +1122,12 @@ local function battle_password()
    return out
 end
 
+-- The battle's name in the server list: players find it there by this name
+-- (they know the password; the name shows 4 of its 10 letters).
+local function battle_session_name(pass)
+   return "Galactic Conquest " .. string.upper(string.sub(pass or "", 7, 10))
+end
+
 local function players_connected()
    local t = turn_state()
    return t and t.seats and table.getn(t.seats) > 1
@@ -1306,7 +1312,7 @@ end
 local function host_create_game(map, pass)
    ScriptCB_SetAmHost(1)
    ScriptCB_SetDedicated(nil)
-   ScriptCB_SetGameName("Galactic Conquest")
+   ScriptCB_SetGameName(battle_session_name(pass))
    local prefs = ScriptCB_GetNetGameDefaults()
    if type(prefs) == "table" then
       prefs.PasswordStr = pass
@@ -1502,6 +1508,36 @@ local function battle_host_tick()
    end
 end
 
+-- Player: this machine's side, the units each side may use and the bonuses,
+-- before joining the host's battle.
+local function battle_prepare_join()
+   battle_set_side()
+   if battle.setup then
+      gct_stock_save_mission_setup(battle.setup) -- the units each side may use
+   end
+   for team, bonus in pairs(battle.bonus or {}) do
+      if string.sub(bonus, 1, 11) ~= "team_bonus_" then
+         bonus = "team_bonus_" .. bonus -- the name the battle checks
+      end
+      ActivateBonus(team, bonus)
+      battle_log("team " .. team .. " plays " .. bonus)
+   end
+end
+
+-- Player: joined; the lobby, as the game's own joins do (ifs_mp_lobby_quick
+-- calls ScriptCB_BeginLobby on the joining player too), then wait there.
+local function battle_open_lobby()
+   -- Joining turns Galactic Conquest rules off (the session does not say it
+   -- is one); turn them back on for the battle.
+   ScriptCB_SetGameRules("metagame")
+   if ifs_missionselect then
+      ifs_missionselect.bForMP = 1
+   end
+   ScriptCB_BeginLobby()
+   battle_step("joining")
+   battle.told = nil
+end
+
 local function battle_join_tick()
    if battle_login_tick("find") then
       return
@@ -1509,41 +1545,85 @@ local function battle_join_tick()
    if battle.step == "find" then
       ScriptCB_SetAmHost(nil)
       ScriptCB_SetDedicated(nil)
+      if not battle.use_invite and ScriptCB_BeginSessionList and ScriptCB_GetSessionList and ScriptCB_BeginJoin then
+         -- As the server browser joins (the way a player over the internet
+         -- got into a normal match): find the battle in the server list,
+         -- join it, and open the lobby once connected.
+         mpsessionlist_listbox_contents = mpsessionlist_listbox_contents or {}
+         mpsessionlist_serverinfo_contents = mpsessionlist_serverinfo_contents or {}
+         mpsessionlist_playerlist_contents = mpsessionlist_playerlist_contents or {}
+         mpsessionlist_listbox_layout = mpsessionlist_listbox_layout or {}
+         mpsessionlist_listbox_layout.SelectedIdx = 1
+         ScriptCB_BeginSessionList()
+         battle.list_name = battle_session_name(battle.pass)
+         battle.list_checked = nil
+         battle_log("looking for the host's battle in the server list (" .. battle.list_name .. ")")
+         battle_step("listing")
+         return
+      end
       if not GCT_BattleJoin(battle.session) then
          battle_fail("bad session from the host")
          return
       end
       ScriptCB_BeginJoinSpecial()
       battle_step("finding")
+   elseif battle.step == "listing" then
+      ScriptCB_UpdateSessionList()
+      if not battle.list_checked or now() - battle.list_checked >= 1 then
+         battle.list_checked = now()
+         ScriptCB_GetSessionList()
+         local list = mpsessionlist_listbox_contents or {}
+         local found
+         for i = 1, table.getn(list) do
+            if type(list[i]) == "table" and type(list[i].namestr) == "string" and
+               string.find(list[i].namestr, battle.list_name, 1, true) then
+               found = i
+            end
+         end
+         if found then
+            mpsessionlist_listbox_layout = mpsessionlist_listbox_layout or {}
+            mpsessionlist_listbox_layout.SelectedIdx = found
+            battle_prepare_join()
+            ScriptCB_BeginJoin(battle.pass)
+            battle_log("found it in the server list (" .. table.getn(list) .. " games listed); joining")
+            battle_step("listjoin")
+            return
+         end
+         if battle_timed_out(20) then
+            battle_log("the host's battle is not in the server list (" .. table.getn(list) ..
+                       " games listed); joining it by its ID instead")
+            if ScriptCB_CancelSessionList then ScriptCB_CancelSessionList() end
+            battle.use_invite = true
+            battle_step("find")
+         end
+      end
+   elseif battle.step == "listjoin" then
+      -- As the server browser's join popup: update the join until it is
+      -- connected (1) or has failed (-1).
+      ScriptCB_UpdateJoin()
+      local done = ScriptCB_IsJoinDone()
+      if type(done) == "number" and done > 0.5 then
+         if ScriptCB_LaunchJoin then ScriptCB_LaunchJoin() end
+         battle_log("connected to the host's battle")
+         battle_open_lobby()
+      elseif type(done) == "number" and done < -0.5 then
+         battle_log("joining from the server list failed; joining by the battle's ID instead")
+         if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
+         battle.use_invite = true
+         battle_step("find")
+      elseif battle_timed_out(30) then
+         battle_log("joining from the server list did not connect in 30 s; joining by the battle's ID instead")
+         if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
+         battle.use_invite = true
+         battle_step("find")
+      end
    elseif battle.step == "finding" then
       ScriptCB_UpdateQuickmatch()
       if ScriptCB_IsQuickmatchDone() == 1 then
-         battle_set_side()
-         if battle.setup then
-            gct_stock_save_mission_setup(battle.setup) -- the units each side may use
-         end
-         for team, bonus in pairs(battle.bonus or {}) do
-            if string.sub(bonus, 1, 11) ~= "team_bonus_" then
-               bonus = "team_bonus_" .. bonus -- the name the battle checks
-            end
-            ActivateBonus(team, bonus)
-            battle_log("team " .. team .. " plays " .. bonus)
-         end
+         battle_prepare_join()
          ScriptCB_LaunchQuickmatch(battle.pass)
-         -- Joining turns Galactic Conquest rules off (the session does not say
-         -- it is one); turn them back on for the battle.
-         ScriptCB_SetGameRules("metagame")
-         -- Then the lobby, as the game's own joins do (ifs_mp_lobby_quick:
-         -- Enter calls ScriptCB_BeginLobby on the joining player too). Without
-         -- it a player on the host's home network still got in, but one over
-         -- the internet never connected to the host's battle.
-         if ifs_missionselect then
-            ifs_missionselect.bForMP = 1
-         end
-         ScriptCB_BeginLobby()
          battle_log("in the host's session; opening its lobby")
-         battle_step("joining")
-         battle.told = nil
+         battle_open_lobby()
       elseif battle_timed_out(30) then
          battle_fail("the host's battle was not found")
       end
@@ -1557,6 +1637,12 @@ local function battle_join_tick()
       ScriptCB_SetGameRules("metagame")
       ScriptCB_UpdateLobby(nil)
       ScriptCB_LaunchLobby()
+      if ScriptCB_IsJoinDone and (not battle.state_logged or now() - battle.state_logged >= 5) then
+         battle.state_logged = now()
+         local d = ScriptCB_IsJoinDone()
+         battle_log("connection to the host's battle: " ..
+                    (d == 1 and "connected" or (d == 0 and "still connecting" or "failed")))
+      end
       if battle_timed_out(25) and (battle.retries or 0) < 2 then
          -- The host's battle did not start loading here: join it again.
          battle.retries = (battle.retries or 0) + 1
@@ -1568,7 +1654,9 @@ local function battle_join_tick()
             GCT_BattleTableLog()
          end
          if ScriptCB_CancelLobby then ScriptCB_CancelLobby() end
+         if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
          if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end
+         battle.use_invite = nil -- the server list first again
          battle_step("find")
       elseif battle_timed_out(90) then
          battle_fail("joining the host's battle timed out")
