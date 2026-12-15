@@ -1457,7 +1457,33 @@ local function battle_host_tick()
          end
       end
       if all then
-         battle_step("launch")
+         -- Each player said they joined; start once their game has actually
+         -- connected to this session (their name is in the game's own player
+         -- list). Over the internet that takes longer than the message.
+         battle.all_at = battle.all_at or now()
+         local missing
+         if GCT_BattleTableHas then
+            for _, peer in ipairs(turn_state().seats) do
+               if peer ~= GCT_NetSelf() and GCT_BattleTableHas(peer) == false then
+                  missing = missing or peer
+               end
+            end
+         end
+         local waited = now() - battle.all_at
+         if not missing then
+            if waited > 0.5 then
+               battle_log("everyone is in the game's player list after " .. math.floor(waited) .. " s")
+            end
+            battle_step("launch")
+         elseif waited > 20 then
+            battle_log(GCT_NetName(missing) .. " is not in the game's player list after 20 s; starting anyway")
+            GCT_BattleTableLog()
+            battle_step("launch")
+         elseif waited - (battle.table_logged or 0) >= 5 then
+            battle.table_logged = waited
+            battle_log("waiting for " .. GCT_NetName(missing) .. "'s game to connect")
+            GCT_BattleTableLog()
+         end
       elseif battle_timed_out(30) then
          -- A battle never starts without everyone.
          battle_call_off("not every player was in the session after 30 s")
@@ -1533,6 +1559,9 @@ local function battle_join_tick()
          battle_log("the battle did not start loading here; joining again (" .. battle.retries .. ")")
          if GCT_NetTraceDump then
             GCT_NetTraceDump() -- where this machine's game sent its packets, and what came back
+         end
+         if GCT_BattleTableLog then
+            GCT_BattleTableLog()
          end
          if ScriptCB_CancelLobby then ScriptCB_CancelLobby() end
          if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end

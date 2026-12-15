@@ -396,6 +396,66 @@ int __cdecl GCT_BattlePlayerTeam(lua_State* L)
    return 0;
 }
 
+// The names in the game's own multiplayer player table (netPlayers), which
+// the game fills as players connect to its session.
+static int table_names(char out[][32], int max)
+{
+   if (!g_name_field || !g_start_stride) return 0;
+   int n = 0;
+   for (int i = 0; i < 64 && n < max; i++) {
+      const char* raw = reinterpret_cast<const char*>(g_name_field + (uintptr_t)i * g_start_stride);
+      memcpy(out[n], raw, 31);
+      out[n][31] = 0;
+      if (out[n][0]) n++;
+   }
+   return n;
+}
+
+// GCT_BattleTableHas(peer): true if that player's name is in the game's own
+// player table (their game has connected to this machine's session), false if
+// not, nil if the table cannot be read.
+static int __cdecl GCT_BattleTableHas(lua_State* L)
+{
+   const char* id = lua::tostring(L, 1);
+   if (!id || !g_name_field || !g_start_stride) {
+      lua::pushnil(L);
+      return 1;
+   }
+   char* end = nullptr;
+   const unsigned long long v = strtoull(id, &end, 10);
+   if (!end || *end || !v) {
+      lua::pushnil(L);
+      return 1;
+   }
+   const std::string name = net_game_name((PeerId)v);
+   char names[64][32];
+   const int n = table_names(names, 64);
+   bool found = false;
+   for (int i = 0; i < n && !found; i++) {
+      found = !name.empty() && name == names[i];
+   }
+   lua::pushboolean(L, found ? 1 : 0);
+   return 1;
+}
+
+// GCT_BattleTableLog(): logs the names in the game's own player table.
+static int __cdecl GCT_BattleTableLog(lua_State* /*L*/)
+{
+   if (!g_name_field || !g_start_stride) {
+      log_line("Battle: the game's player list cannot be read here");
+      return 0;
+   }
+   char names[64][32];
+   const int n = table_names(names, 64);
+   std::string list;
+   for (int i = 0; i < n; i++) {
+      if (i) list += ", ";
+      list += names[i];
+   }
+   log_line("Battle: the game's own player list has %d name(s)%s%s", n, n ? ": " : "", list.c_str());
+   return 0;
+}
+
 // GCT_BattlePlayerTeamsCheck(): logs any versus player not found in the
 // battle's player entries (their side was left to the game).
 int __cdecl GCT_BattlePlayerTeamsCheck(lua_State* L)
@@ -599,6 +659,8 @@ void battle_register(lua_State* L)
 {
    lua::set_global_function(L, "GCT_BattleSession", GCT_BattleSession);
    lua::set_global_function(L, "GCT_BattleJoin", GCT_BattleJoin);
+   lua::set_global_function(L, "GCT_BattleTableHas", GCT_BattleTableHas);
+   lua::set_global_function(L, "GCT_BattleTableLog", GCT_BattleTableLog);
    lua::set_global_function(L, "GCT_BattleReady", GCT_BattleReady);
    lua::set_global_function(L, "GCT_BattleIgnoreResult", GCT_BattleIgnoreResult);
    lua::set_global_function(L, "GCT_BattleSpawnDelay", GCT_BattleSpawnDelay);
