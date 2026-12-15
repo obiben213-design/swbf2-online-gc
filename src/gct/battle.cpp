@@ -144,11 +144,13 @@ int __cdecl GCT_BattlePrepareJoin(lua_State* /*L*/)
 }
 
 static bool g_galaxy_ready = false;
+static bool g_listed_ready = false;
 
 // GCT_BattleGalaxyState(): the game's Galaxy lobby state on this machine, for
 // the log: lobby state (3 = a join is pending), the lobby entered (decimal
-// string, nil if none) and the join result (0 = joined). Nothing if the
-// addresses do not check out.
+// string, nil if none), the join result (0 = joined) and how many games the
+// online service returned for the last server list (nil if not readable).
+// Nothing if the addresses do not check out.
 int __cdecl GCT_BattleGalaxyState(lua_State* L)
 {
    if (!g_galaxy_ready) return 0;
@@ -166,7 +168,14 @@ int __cdecl GCT_BattleGalaxyState(lua_State* L)
       lua::pushnil(L);
    }
    lua::pushnumber(L, (float)result);
-   return 3;
+   if (g_listed_ready) {
+      unsigned int listed;
+      memcpy(&listed, game_ptr<const void*>(addr::gListedLobbyCount), sizeof(listed));
+      lua::pushnumber(L, (float)listed);
+   } else {
+      lua::pushnil(L);
+   }
+   return 4;
 }
 
 // GCT_BattleJoin(id): sets the game's invite target to session `id` (a decimal
@@ -640,6 +649,9 @@ bool battle_init()
    g_galaxy_ready = code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netLobbyState, 64) &&
                     code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netEnteredLobbyId, 64) &&
                     code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netConnectState, 64);
+   g_listed_ready = code_refers_to(addr::Galaxy_OnLobbyList, addr::gListedLobbyCount, 64) &&
+                    code_refers_to(addr::Galaxy_OnLobbyList, addr::netLobbyState, 64);
+   log_line("Battle server list count: %s", g_listed_ready ? "readable" : "not readable");
    log_line("Battle lobby state: %s", g_galaxy_ready ? "readable" : "not readable (addresses not found)");
    log_line(g_ready ? "Battle handoff: session addresses check out"
                     : "Battle handoff: session addresses do not match this .exe; battles stay single player");

@@ -113,6 +113,9 @@ constexpr uintptr_t netLobbyState = 0x01E65040;                // int (D NetSetu
 constexpr uintptr_t netEnteredLobbyId = 0x01EE7D40;            // unsigned __int64 (D)
 constexpr uintptr_t netConnectState = 0x01E65034;              // int (D)
 constexpr uintptr_t Galaxy_OnLobbyEntered = 0x005D4DB0;        // writes all three (D gfGalaxy.cpp)
+// How many lobbies the online service returned for the last server list.
+constexpr uintptr_t gListedLobbyCount = 0x01E65044;            // unsigned int (D gfGalaxy.cpp)
+constexpr uintptr_t Galaxy_OnLobbyList = 0x005D4DF0;           // writes it (D)
 
 // Respawn time. The Lua SetSpawnDelay functions force 15 s in online games, so
 // the mod calls the spawn manager directly. (D SpawnManager.cpp)

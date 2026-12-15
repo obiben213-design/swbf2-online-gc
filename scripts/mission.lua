@@ -14,7 +14,7 @@
 GCT_Log("mission.lua: mod " .. GCT_Version() .. ", ping -> " .. GCT_Ping())
 
 local kRespawnSeconds = 5
-local kWaitSeconds = 90 -- the most the host waits for players to load
+local kWaitSeconds = 150 -- the most the host waits for players to load (a join may be tried 3 times)
 
 local live = GCT_KeepGet("battle_live")
 local function now()
