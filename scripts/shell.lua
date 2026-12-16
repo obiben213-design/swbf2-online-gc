@@ -14,6 +14,17 @@
 
 GCT_Log("shell.lua: mod " .. GCT_Version() .. ", ping -> " .. GCT_Ping())
 
+-- Script errors: the game reports a failed script through _ALERT, which
+-- writes nowhere we can read. They go to gct.log too (a menus start-up script
+-- that failed left the game with no menu movie, and it crashed).
+if not gct_stock_alert then
+   gct_stock_alert = _ALERT or function() end
+   _ALERT = function(msg)
+      GCT_Log("script error: " .. tostring(msg))
+      return gct_stock_alert(msg)
+   end
+end
+
 -- Out of a battle: the side select is the game's own again.
 if GCT_BattleWantTeam then
    GCT_BattleWantTeam(0)
@@ -53,6 +64,12 @@ function gct_apply_galaxy(state, in_place)
    -- Live updates restart from this galaxy.
    GCT_KeepSet("delta_seq", nil)
    gct_queued_deltas = {}
+
+   -- Bonus cards in this game's numbering (see gct_cards).
+   for i = 11, 12 do
+      gct_cards.keep_host(i, state[i])
+      state[i] = gct_cards.to_local(i, state[i])
+   end
 
    GCT_Log("applying the host's galaxy: turn " .. tostring(state[14]) .. ", team " .. tostring(team))
    ScriptCB_SaveMetagameState(unpack(state))
@@ -100,7 +117,7 @@ end
 local kOnlineKeys = {
    "turn", "turn_start", "seats", "teams", "team_picks", "even_side", "battle_live",
    "battle_soon", "battle_left", "battle_side", "bscreen", "host_left_battle",
-   "need_ready", "net_changes", "delta_seq", "takeover_from",
+   "need_ready", "net_changes", "delta_seq", "takeover_from", "host_cards", "cards_host",
 }
 function gct_clear_online_state(why)
    for i = 1, table.getn(kOnlineKeys) do
@@ -752,6 +769,150 @@ local function host_handle_proposal(from, m)
    end
 end
 
+-- ---- Bonus cards between different card lists ---------------------------------
+-- The galaxy keeps bonus cards by their place in the game's card list: value
+-- 11 is each team's owned cards ({[team] = {[place] = true}}), value 12 its
+-- battle slots ({[team] = {place or 0, ...}}). The Remaster mod puts a card
+-- (surveillance, the game's own sensor_array bonus) in front of the list, so
+-- a host with it and a player without it number every card differently.
+-- A player keeps these two values in the host's numbering for everything it
+-- shares (proposals, checksums, updates) and in its own for its screens. A
+-- card the player's game does not have stays in the host's copy, untouched
+-- (and a slot holding one shows empty here).
+gct_cards = {}
+
+-- This game's card list: card names in order.
+function gct_cards.mine()
+   local out = {}
+   local list = ifs_purchase_tech_table_freeform
+   if type(list) == "table" then
+      for i = 1, table.getn(list) do
+         local c = list[i]
+         table.insert(out, type(c) == "table" and tostring(c.bonus or c.name or "?") or "?")
+      end
+   end
+   return out
+end
+
+-- host place -> this game's place, and back; nil when the numbering is the
+-- same (or this machine is the host).
+function gct_cards.maps()
+   local host = GCT_KeepGet("host_cards")
+   if GCT_NetIsHost() or type(host) ~= "table" then
+      return nil
+   end
+   local mine = gct_cards.mine()
+   local by_name = {}
+   for i = 1, table.getn(mine) do
+      by_name[mine[i]] = by_name[mine[i]] or i
+   end
+   local h2l, l2h, same = {}, {}, table.getn(host) == table.getn(mine)
+   for i = 1, table.getn(host) do
+      local l = by_name[host[i]]
+      if l then
+         h2l[i] = l
+         l2h[l] = i
+      end
+      if l ~= i then
+         same = false
+      end
+   end
+   if same then
+      return nil
+   end
+   return h2l, l2h
+end
+
+-- Value 11 or 12 in the host's numbering -> this game's.
+function gct_cards.to_local(i, v)
+   local h2l = gct_cards.maps()
+   if not h2l or type(v) ~= "table" then
+      return v
+   end
+   local out = {}
+   for team, cards in pairs(v) do
+      if type(cards) == "table" then
+         out[team] = {}
+         for place, x in pairs(cards) do
+            if i == 11 and type(place) == "number" then
+               if h2l[place] then
+                  out[team][h2l[place]] = x
+               end
+            elseif i == 12 then
+               out[team][place] = (type(x) == "number" and x ~= 0) and (h2l[x] or 0) or x
+            else
+               out[team][place] = x
+            end
+         end
+      else
+         out[team] = cards
+      end
+   end
+   return out
+end
+
+-- Value 11 or 12 in this game's numbering -> the host's, with the cards this
+-- game does not have taken from the host's last copy (`host_v`).
+function gct_cards.to_host(i, v, host_v)
+   local h2l, l2h = gct_cards.maps()
+   if not h2l or type(v) ~= "table" then
+      return v
+   end
+   if type(host_v) ~= "table" then
+      host_v = {}
+   end
+   local out = {}
+   for team, cards in pairs(v) do
+      if type(cards) == "table" then
+         out[team] = {}
+         local hv = type(host_v[team]) == "table" and host_v[team] or {}
+         for place, x in pairs(cards) do
+            if i == 11 and type(place) == "number" then
+               if l2h[place] then
+                  out[team][l2h[place]] = x
+               end
+            elseif i == 12 then
+               local h = (type(x) == "number" and x ~= 0) and l2h[x] or nil
+               local was = hv[place]
+               if h then
+                  out[team][place] = h
+               elseif type(was) == "number" and was ~= 0 and not h2l[was] then
+                  out[team][place] = was -- a card this game lacks, still in its slot
+               else
+                  out[team][place] = (type(x) == "number") and 0 or x
+               end
+            else
+               out[team][place] = x
+            end
+         end
+         if i == 11 then
+            for place, x in pairs(hv) do
+               if type(place) == "number" and not h2l[place] then
+                  out[team][place] = x -- owned, but not a card in this game
+               end
+            end
+         end
+      else
+         out[team] = cards
+      end
+   end
+   return out
+end
+
+-- The host's copies of values 11 and 12, as last received.
+function gct_cards.keep_host(i, v)
+   if gct_cards.maps() then
+      local kept = GCT_KeepGet("cards_host") or {}
+      kept[i] = v
+      GCT_KeepSet("cards_host", kept)
+   end
+end
+
+function gct_cards.host_copy(i)
+   local kept = GCT_KeepGet("cards_host")
+   return type(kept) == "table" and kept[i] or nil
+end
+
 -- ---- Live galaxy updates (Phase 5d) ---------------------------------------------
 -- The 26 shared values, in the order ifs_freeform_main:SaveState saves them.
 -- 3 (local profile names) and 15 (screen to reopen) belong to each machine,
@@ -762,8 +923,9 @@ function gct_shared_state()
    local f = ifs_freeform_fleet or {}
    return {
       m.custom, m.scenario, nil, m.lastSelected, m.lastFleet, m.planetTeam, m.planetFleet,
-      m.planetNext, m.teamResources, ifs_purchase_unit_owned, ifs_purchase_tech_cards,
-      ifs_purchase_tech_using, m.playerTeam, m.turnNumber, nil, f.turnNumber, f.planetStart,
+      m.planetNext, m.teamResources, ifs_purchase_unit_owned,
+      gct_cards.to_host(11, ifs_purchase_tech_cards, gct_cards.host_copy(11)),
+      gct_cards.to_host(12, ifs_purchase_tech_using, gct_cards.host_copy(12)), m.playerTeam, m.turnNumber, nil, f.turnNumber, f.planetStart,
       f.planetNext, m.launchMission, m.activeBonus, m.winnerTeam, m.fleetBattle,
       m.recentPlanets, m.planetResources, m.battleResources, m.soakMode,
       n = 26,
@@ -782,8 +944,8 @@ gct_value_setters = {
    function(v) ifs_freeform_main.planetNext = v end,
    function(v) ifs_freeform_main.teamResources = v end,
    function(v) ifs_purchase_unit_owned = v end,
-   function(v) ifs_purchase_tech_cards = v end,
-   function(v) ifs_purchase_tech_using = v end,
+   function(v) gct_cards.keep_host(11, v) ifs_purchase_tech_cards = gct_cards.to_local(11, v) end,
+   function(v) gct_cards.keep_host(12, v) ifs_purchase_tech_using = gct_cards.to_local(12, v) end,
    function(v) ifs_freeform_main.playerTeam = v end,
    function(v) ifs_freeform_main.turnNumber = v end,
    nil,
@@ -1163,7 +1325,8 @@ end
 -- A Galactic Conquest battle becomes a multiplayer battle hosted by the host,
 -- through the same game functions the multiplayer menus use. The host's game
 -- creates the session; its ID and password go to the players over the mod's
--- own connection, and each player's game joins it through the invite path.
+-- own connection, and each player's game joins it from the game's own
+-- server browser.
 
 local battle -- the battle being set up on this machine, if any
 -- The online part started early, while the bonus cards are being picked
@@ -1257,7 +1420,6 @@ local function battle_fail(why)
    local role = battle and battle.role
    battle = nil
    gct_battle_close_browser()
-   if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end
    if ScriptCB_CancelLobby then ScriptCB_CancelLobby() end
    if ScriptCB_CloseNetShell then ScriptCB_CloseNetShell(1) end
    if ScriptCB_CancelLogin then ScriptCB_CancelLogin() end
@@ -1404,6 +1566,39 @@ function gct_battle_start_host()
    battle_begin_login()
 end
 
+-- Tickets: the map's count times the game's ticket multiplier for the rules
+-- the battle uses. Other mods' options can set that multiplier (150% with the
+-- Remaster mod and the v1.3 patch: 225 tickets instead of 150); stock Galactic
+-- Conquest is 100%. Host only, after the battle's rules are set; the old value
+-- comes back on the galaxy (gct_ticket_mult_restore).
+function gct_ticket_mult_battle()
+   local prefs = ScriptCB_GetNetGameDefaults()
+   if type(prefs) ~= "table" or type(prefs.iCONMult) ~= "number" or
+      (prefs.iCONMult == 100 and (prefs.iDMMult == nil or prefs.iDMMult == 100)) then
+      return
+   end
+   if not GCT_KeepGet("ticket_mult_was") then
+      GCT_KeepSet("ticket_mult_was", { con = prefs.iCONMult, dm = prefs.iDMMult, rules = battle_rules() })
+   end
+   battle_log("ticket multiplier " .. prefs.iCONMult .. "% (another mod's setting); 100% for this battle")
+   prefs.iCONMult = 100
+   prefs.iDMMult = 100
+   ScriptCB_SetNetGameDefaults(prefs)
+end
+
+-- Back on the galaxy (its rules are the battle's): the multiplier as it was.
+function gct_ticket_mult_restore()
+   local was = GCT_KeepGet("ticket_mult_was")
+   local prefs = type(was) == "table" and was.rules == "metagame" and ScriptCB_GetNetGameDefaults()
+   if type(prefs) == "table" then
+      prefs.iCONMult = was.con
+      prefs.iDMMult = was.dm
+      ScriptCB_SetNetGameDefaults(prefs)
+      battle_log("ticket multiplier back to " .. tostring(was.con) .. "%")
+   end
+   GCT_KeepSet("ticket_mult_was", nil)
+end
+
 -- Host: creates the battle's game and opens its session (the calls the
 -- multiplayer menu makes).
 local function host_create_game(map, pass)
@@ -1432,6 +1627,7 @@ local function host_create_game(map, pass)
    end
    battle_set_side()
    ScriptCB_SetGameRules(battle_rules())
+   gct_ticket_mult_battle()
    ScriptCB_SetMissionNames(map, nil)
    ScriptCB_BeginLobby()
 end
@@ -1613,6 +1809,10 @@ local function battle_host_tick()
       end
    elseif battle.step == "launch" then
       -- The players are in the session and load as soon as the host starts.
+      if not battle.rema_packed then
+         battle.rema_packed = true
+         gct_rema_pack_save()
+      end
       ScriptCB_UpdateLobby(nil)
       ScriptCB_LaunchLobby()
       if battle_timed_out(60) then
@@ -1621,9 +1821,39 @@ local function battle_host_tick()
    end
 end
 
+-- The Remaster mod keeps its settings in the galaxy save while a battle runs:
+-- its own battle start (ScriptCB_EnterMission) puts a settings table in front
+-- of the galaxy, its battle script takes it out, and its "quit to the menus"
+-- puts it back for the menus to take out again. An online battle starts from
+-- the multiplayer lobby instead, so the table was never there: the quit saved
+-- nothing in front of the galaxy, the menus did not take it out, and the
+-- galaxy read every value one place off (its start-up script failed and the
+-- game was left with no galaxy). Done here as Remaster's battle start does.
+function gct_rema_pack_save()
+   if type(rema_database) ~= "table" or not ScriptCB_IsMetagameStateSaved or not ScriptCB_IsMetagameStateSaved() then
+      return
+   end
+   local function pack(...)
+      return arg
+   end
+   local v = pack(ScriptCB_LoadMetagameState())
+   if type(v[1]) == "table" and v[1].isRemaDatabase then
+      return -- already there
+   end
+   if v.n ~= 26 then
+      GCT_Log("battle: the galaxy save has " .. tostring(v.n) .. " values; the Remaster settings were not added")
+      return
+   end
+   ScriptCB_SaveMetagameState({ isRemaDatabase = true, data = rema_database.data,
+                                scripts_IF = rema_database.scripts_IF, scripts_IG = rema_database.scripts_IG },
+                              unpack(v))
+   GCT_Log("battle: the Remaster mod's settings put in front of the galaxy, as its own battle start does")
+end
+
 -- Player: this machine's side, the units each side may use and the bonuses,
 -- before joining the host's battle.
 local function battle_prepare_join()
+   gct_rema_pack_save()
    battle_set_side()
    if battle.setup then
       gct_stock_save_mission_setup(battle.setup) -- the units each side may use
@@ -1632,25 +1862,23 @@ local function battle_prepare_join()
       if string.sub(bonus, 1, 11) ~= "team_bonus_" then
          bonus = "team_bonus_" .. bonus -- the name the battle checks
       end
-      ActivateBonus(team, bonus)
-      battle_log("team " .. team .. " plays " .. bonus)
+      if string.find(bonus, "leader", 1, true) then
+         -- The leader bonus runs the hero rules (who is the hero, when it
+         -- unlocks) on the machine that has it. In a multiplayer battle those
+         -- belong to the host, which sends the hero to everyone; a player's
+         -- game running them too froze as the battle began when the player's
+         -- own team had it (co-op, or two players on one side). The host
+         -- alone plays it; the hero still shows on every machine.
+         battle_log("team " .. team .. " plays " .. bonus .. " (run by the host)")
+      else
+         ActivateBonus(team, bonus)
+         battle_log("team " .. team .. " plays " .. bonus)
+      end
    end
 end
 
 -- Player: joined; the lobby, as the game's own joins do (ifs_mp_lobby_quick
 -- calls ScriptCB_BeginLobby on the joining player too), then wait there.
-local function battle_open_lobby()
-   -- Joining turns Galactic Conquest rules off (the session does not say it
-   -- is one); turn them back on for the battle.
-   ScriptCB_SetGameRules("metagame")
-   if ifs_missionselect then
-      ifs_missionselect.bForMP = 1
-   end
-   ScriptCB_BeginLobby()
-   battle_step("joining")
-   battle.told = nil
-end
-
 -- Text from the online list for the log: printable characters, 40 at most.
 function gct_log_text(t)
    if type(t) ~= "string" then
@@ -1658,24 +1886,6 @@ function gct_log_text(t)
    end
    t = string.gsub(t, "[^ %w%p]", "")
    return string.sub(t, 1, 40)
-end
-
--- Player: (re)starts the server list, as the server browser does.
-local function battle_list_begin()
-   if ScriptCB_CancelSessionList then ScriptCB_CancelSessionList() end
-   if ScriptCB_SetInNetGame then ScriptCB_SetInNetGame(nil) end
-   mpsessionlist_listbox_contents = mpsessionlist_listbox_contents or {}
-   mpsessionlist_serverinfo_contents = mpsessionlist_serverinfo_contents or {}
-   mpsessionlist_playerlist_contents = mpsessionlist_playerlist_contents or {}
-   mpsessionlist_listbox_layout = mpsessionlist_listbox_layout or {}
-   mpsessionlist_listbox_layout.FirstShownIdx = 1
-   mpsessionlist_listbox_layout.SelectedIdx = 1
-   mpsessionlist_listbox_layout.CursorIdx = nil
-   if ScriptCB_ApplyFilters then
-      ScriptCB_ApplyFilters("", "", "", "", "", "", "") -- no name, map, era, ping or type filter
-   end
-   ScriptCB_BeginSessionList()
-   battle.list_began = now()
 end
 
 -- Player: logs (every 2 s) which online lobby this machine's game is in and
@@ -1701,104 +1911,22 @@ local function battle_join_tick()
       return
    end
    if battle.step == "find" then
-      -- Joins from the server list, as the server browser does. (The invite
-      -- path, ScriptCB_BeginJoinSpecial, does not join the session it is
-      -- given: in this game it joins the first game in the online list. Over
-      -- the internet that was always someone else's server, which is why
-      -- players never reached the host; on a home network the host's own
-      -- game happened to be first.)
+      -- Joins through the game's own server browser, opened over the galaxy:
+      -- it sets the search up itself and joins with its own popup and lobby.
       ScriptCB_SetAmHost(nil)
       ScriptCB_SetDedicated(nil)
-      if battle.use_invite then
-         -- The game's join-by-ID path, logged so the log shows which online
-         -- lobby it really enters (see battle_log_lobby).
-         if not GCT_BattleJoin(battle.session) then
-            battle_fail("bad session from the host")
-            return
-         end
-         ScriptCB_BeginJoinSpecial()
-         battle_step("finding")
+      if not (ifs_mp_sessionlist and ifs_mp_sessionlist_fnStartJoin and ScriptCB_PushScreen) then
+         battle_fail("the game's server browser screen is missing")
          return
       end
       if GCT_BattlePrepareJoin then GCT_BattlePrepareJoin() end
-      if not battle.no_browser and ifs_mp_sessionlist and ifs_mp_sessionlist_fnStartJoin and ScriptCB_PushScreen then
-         -- The game's own server browser, opened over the galaxy: it sets the
-         -- search up itself (the mod's own search always came back empty,
-         -- while a player joined a battle from this screen at once).
-         battle_prepare_join()
-         gct_browser_open = true
-         ScriptCB_PushScreen("ifs_mp_sessionlist")
-         battle.list_name = battle_session_name(battle.pass)
-         battle.list_since = now()
-         battle_log("opened the server browser; looking for " .. battle.list_name)
-         battle_step("browser")
-         return
-      end
-      battle_list_begin()
+      battle_prepare_join()
+      gct_browser_open = true
+      ScriptCB_PushScreen("ifs_mp_sessionlist")
       battle.list_name = battle_session_name(battle.pass)
-      battle.list_since = battle.list_since or now()
-      battle_log("looking for the host's battle in the server list (" .. battle.list_name .. ")")
-      battle_step("listing")
-   elseif battle.step == "listing" then
-      if not battle.told or now() - battle.told >= 2 then
-         battle.told = now()
-         GCT_GcSend(host_id(), { kind = "battle_seek" }) -- still looking; the host waits
-      end
-      local raw = ScriptCB_UpdateSessionList()
-      if raw and raw ~= 0 then
-         battle.list_raw = true
-      end
-      if not battle.list_checked or now() - battle.list_checked >= 1 then
-         battle.list_checked = now()
-         ScriptCB_GetSessionList()
-         local list = mpsessionlist_listbox_contents or {}
-         local found
-         for i = 1, table.getn(list) do
-            if type(list[i]) == "table" and type(list[i].namestr) == "string" and
-               string.find(list[i].namestr, battle.list_name, 1, true) then
-               found = i
-            end
-         end
-         if found then
-            mpsessionlist_listbox_layout = mpsessionlist_listbox_layout or {}
-            mpsessionlist_listbox_layout.SelectedIdx = found
-            battle_prepare_join()
-            ScriptCB_BeginJoin(battle.pass)
-            battle_log("found it in the server list (" .. table.getn(list) .. " games listed); joining")
-            battle_step("listjoin")
-            return
-         end
-         local pct = ScriptCB_GetSessionListPercent and ScriptCB_GetSessionListPercent() or 0
-         if not battle.list_logged or now() - battle.list_logged >= 5 then
-            battle.list_logged = now()
-            local names = {}
-            for i = 1, math.min(table.getn(list), 6) do
-               if type(list[i]) == "table" then
-                  table.insert(names, gct_log_text(list[i].namestr))
-               end
-            end
-            local listed
-            if GCT_BattleGalaxyState then
-               local _, _, _, n = GCT_BattleGalaxyState()
-               listed = n
-            end
-            battle_log("server list: " .. table.getn(list) .. " game(s) shown, " ..
-                       (battle.list_raw and "some" or "none") .. " found by the game, " ..
-                       (listed and (listed .. " returned by the online service, ") or "") ..
-                       math.floor(pct) .. "% done" ..
-                       (table.getn(names) > 0 and (": " .. table.concat(names, ", ")) or ""))
-         end
-         if now() - battle.list_since > 25 then
-            -- Not in the list: try the join-by-ID path, and log which lobby
-            -- it enters.
-            battle_log("not in the server list after 25 s; trying the join-by-ID path")
-            if ScriptCB_CancelSessionList then ScriptCB_CancelSessionList() end
-            battle.use_invite = true
-            battle_step("find")
-         elseif pct >= 100 and now() - battle.list_began > 12 then
-            battle_list_begin() -- the list is complete without it: ask again
-         end
-      end
+      battle.list_since = now()
+      battle_log("opened the server browser; looking for " .. battle.list_name)
+      battle_step("browser")
    elseif battle.step == "browser" then
       -- The browser screen updates its own list; find the battle in it and
       -- join it with the browser's own join (its popup, then its lobby).
@@ -1878,69 +2006,6 @@ local function battle_join_tick()
       elseif battle_timed_out(60) then
          battle_fail("joining from the server browser timed out")
       end
-   elseif battle.step == "finding" then
-      ScriptCB_UpdateQuickmatch()
-      if ScriptCB_IsQuickmatchDone() == 1 then
-         battle_prepare_join()
-         ScriptCB_LaunchQuickmatch(battle.pass)
-         battle_log("found a game by ID; opening its lobby")
-         battle_open_lobby()
-      elseif battle_timed_out(30) then
-         battle_fail("the host's battle was not found")
-      end
-   elseif battle.step == "listjoin" then
-      -- As the server browser's join popup: update the join until it is
-      -- connected (1) or has failed (-1).
-      ScriptCB_UpdateJoin()
-      local done = ScriptCB_IsJoinDone()
-      battle_log_lobby()
-      if type(done) == "number" and done > 0.5 then
-         if ScriptCB_LaunchJoin then ScriptCB_LaunchJoin() end
-         battle_log("connected to the host's battle")
-         battle_open_lobby()
-      elseif (type(done) == "number" and done < -0.5) or battle_timed_out(30) then
-         battle_log(type(done) == "number" and done < -0.5 and "joining from the server list failed; looking again"
-                    or "joining from the server list did not connect in 30 s; looking again")
-         if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
-         battle.list_since = nil
-         battle_step("find")
-      end
-   elseif battle.step == "joining" then
-      -- In the session: the host may start. Sent again every 2 s until the
-      -- battle loads (one can arrive late while the game is joining).
-      if battle_timed_out(1.5) and (not battle.told or now() - battle.told >= 2) then
-         battle.told = now()
-         GCT_GcSend(host_id(), { kind = "battle_ready" })
-      end
-      ScriptCB_SetGameRules("metagame")
-      ScriptCB_UpdateLobby(nil)
-      ScriptCB_LaunchLobby()
-      battle_log_lobby()
-      if ScriptCB_IsJoinDone and (not battle.state_logged or now() - battle.state_logged >= 5) then
-         battle.state_logged = now()
-         local d = ScriptCB_IsJoinDone()
-         battle_log("connection to the host's battle: " ..
-                    (d == 1 and "connected" or (d == 0 and "still connecting" or "failed")))
-      end
-      if battle_timed_out(25) and (battle.retries or 0) < 2 then
-         -- The host's battle did not start loading here: join it again.
-         battle.retries = (battle.retries or 0) + 1
-         battle_log("the battle did not start loading here; joining again (" .. battle.retries .. ")")
-         if GCT_NetTraceDump then
-            GCT_NetTraceDump() -- where this machine's game sent its packets, and what came back
-         end
-         if GCT_BattleTableLog then
-            GCT_BattleTableLog()
-         end
-         if ScriptCB_CancelLobby then ScriptCB_CancelLobby() end
-         if ScriptCB_CancelJoin then ScriptCB_CancelJoin() end
-         if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end
-         battle.use_invite = nil
-         battle.list_since = nil
-         battle_step("find")
-      elseif battle_timed_out(90) then
-         battle_fail("joining the host's battle timed out")
-      end
    end
 end
 
@@ -1950,8 +2015,7 @@ function battle_drop_join()
       battle = nil
       battle_pre = nil
       gct_battle_close_browser()
-      if ScriptCB_CancelQuickmatch then ScriptCB_CancelQuickmatch() end
-      if ScriptCB_CloseNetShell then ScriptCB_CloseNetShell(1) end
+         if ScriptCB_CloseNetShell then ScriptCB_CloseNetShell(1) end
       if ScriptCB_CancelLogin then ScriptCB_CancelLogin() end
       if ScriptCB_SetInNetGame then ScriptCB_SetInNetGame(nil) end
       ScriptCB_SetGameRules("metagame")
@@ -2028,7 +2092,8 @@ function gct_battle_message(from, m)
                  setup = clean_setup(m.setup, 4, { n = 400 }), bonus = clean_bonus(m.bonus) }
       local t = turn_state()
       GCT_KeepSet("battle_live", { host = from, mode = t and t.mode, teams = t and t.teams,
-                                   codes = ifs_freeform_main and ifs_freeform_main.teamCode })
+                                   codes = ifs_freeform_main and ifs_freeform_main.teamCode,
+                                   bonus = battle.bonus })
       gct_mirror_end()
       battle_log("joining the host's battle")
       local p = battle_pre
@@ -2047,7 +2112,11 @@ end
 -- The galaxy calls ScriptCB_EnterMission to start a battle. Online, the host
 -- starts a multiplayer battle instead; offline it is the game as normal.
 gct_stock_enter_mission = gct_stock_enter_mission or ScriptCB_EnterMission
-ScriptCB_EnterMission = function(a, b, c)
+-- The game's ScriptCB_EnterMission starts a battle only when it is called
+-- with no arguments at all; passing them on as (a, b, c) handed it three
+-- nils, so it did nothing: Instant Action and single-player Galactic Conquest
+-- sat on a black screen. The arguments are passed on exactly as given.
+ScriptCB_EnterMission = function(...)
    if battle then
       return -- the online battle is already starting
    end
@@ -2055,7 +2124,7 @@ ScriptCB_EnterMission = function(a, b, c)
       gct_battle_start_host()
       return
    end
-   return gct_stock_enter_mission(a, b, c)
+   return gct_stock_enter_mission(unpack(arg))
 end
 
 -- ---- Battle screens on every machine -----------------------------------------
@@ -2346,6 +2415,9 @@ end)
 -- Host: every card played (by the host, a player or the AI) is shown to all.
 wrap(ifs_freeform_battle_card, "AcceptBonus", function(original)
    return function(self)
+      if not gct_online() then
+         return original(self) -- offline (single player): the game as normal
+      end
       if GCT_NetIsHost() then
          local item = self.selected and self.useActive and self.useActive[self.selected]
          broadcast({ kind = "bpick", screen = "card", team = ifs_freeform_main.playerTeam,
@@ -2365,7 +2437,8 @@ end)
 -- Host: the attacker's and defender's own choices on the host machine.
 wrap(ifs_freeform_battle_mode, "Input_Accept", function(original)
    return function(self, a, b)
-      if not GCT_NetIsHost() then
+      -- Online players only: offline (single player) the screen works as normal.
+      if gct_online() and not GCT_NetIsHost() then
          if gct_pick and gct_pick.actor == GCT_NetSelf() and gct_pick.screen == "mode" then
             local modes = self.modes or {}
             local choice = (modes[self.CurButton] and self.CurButton) or (modes[self.PrevButton] and self.PrevButton)
@@ -2386,7 +2459,8 @@ end)
 
 wrap(ifs_freeform_battle, "Input_Accept", function(original)
    return function(self, a, b)
-      if not GCT_NetIsHost() then
+      -- Online players only: offline (single player) the screen works as normal.
+      if gct_online() and not GCT_NetIsHost() then
          if gct_pick and gct_pick.actor == GCT_NetSelf() and gct_pick.screen == "intro" then
             gct_player_send_pick(self.CurButton == "_back" and "cancel" or "go")
          end
@@ -2721,6 +2795,10 @@ function gct_player_battle_pick(m)
          end
       end
    end
+   if not screen.selected and type(m.choice) == "number" and m.choice ~= 0 then
+      GCT_Log("the host played a bonus card this game does not have (slot " .. m.choice .. ")")
+      return
+   end
    gct_showing_pick = true
    screen:AcceptBonus() -- shows (and plays the sound of) the card played
    gct_showing_pick = nil
@@ -2836,6 +2914,7 @@ local function after_battle()
    end
    if GCT_NetIsHost() then
       GCT_BattleForceResult(0) -- a surrender's result has been read
+      gct_ticket_mult_restore()
       if live.cancelled then
          GCT_BattleIgnoreResult(false)
          battle_log("the battle was cancelled; it starts again from the attack")
@@ -3122,9 +3201,9 @@ wrap(ifs_freeform_menu, "Input_Accept", function(original)
 end)
 if type(ScriptCB_QuitToWindows) == "function" and not gct_stock_quit_windows then
    gct_stock_quit_windows = ScriptCB_QuitToWindows
-   ScriptCB_QuitToWindows = function(a, b)
+   ScriptCB_QuitToWindows = function(...)
       GCT_Log("quitting the game (asked from the menu)")
-      return gct_stock_quit_windows(a, b)
+      return gct_stock_quit_windows(unpack(arg))
    end
 end
 if type(SetState) == "function" and not gct_stock_set_state then
@@ -3155,10 +3234,20 @@ end
 -- The galaxy's colors are the game's "as seen by the team whose turn it is".
 -- Online, every machine sees it as its own team, on every turn: seen as the AI
 -- (its turn in co-op) the game has no colors and every planet was grey.
+-- The galaxy asks for team colours several times per planet every frame
+-- (more with the Remaster mod), and each turn_state() builds a new table: the
+-- garbage made the galaxy stutter. This machine's team is looked up again at
+-- most every half second.
+local color_team = { at = -1 }
 wrap(ifs_freeform_main, "GetTeamColor", function(original)
    return function(self, team)
-      local t = turn_state()
-      local mine = t and t.teams and t.teams[GCT_NetSelf()]
+      local clock = now()
+      if clock < color_team.at or clock - color_team.at > 0.5 then
+         local t = turn_state()
+         color_team.mine = t and t.teams and t.teams[GCT_NetSelf()]
+         color_team.at = clock
+      end
+      local mine = color_team.mine
       local colors = self.teamColor
       if mine and type(colors) == "table" and type(colors[mine]) == "table" and type(colors[mine][team]) == "table" then
          local c = colors[mine][team]

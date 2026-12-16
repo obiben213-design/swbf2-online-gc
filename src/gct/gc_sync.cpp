@@ -569,16 +569,35 @@ int __cdecl GCT_GcSendNextSave(lua_State*)
    return 0;
 }
 
+// A Galactic Conquest save holds 26 values (ifs_freeform_main:SaveState).
+constexpr int kGalaxyValues = 26;
+
 void gc_sync_on_save_metagame(lua_State* L)
 {
-   const int n = lua::gettop(L);
+   const int top = lua::gettop(L);
 
-   // The state is the call's arguments 1..n, stored as {[1]=..., ..., n=n}.
+   // The Remaster mod saves its settings table in front of the galaxy when a
+   // battle starts, and saves its settings alone at other times. Its table is
+   // skipped, and a save with fewer values than a galaxy is not one.
+   int first = 1;
+   if (top >= 1 && lua::type(L, 1) == addr::LUA_TTABLE) {
+      lua::pushstring(L, "isRemaDatabase");
+      lua::gettable(L, 1);
+      if (lua::toboolean(L, -1)) first = 2;
+      lua::settop(L, top);
+   }
+   const int n = top - first + 1;
+   if (n < kGalaxyValues) {
+      log_line("GC: a save with %d value(s) is not a galaxy (another mod's settings); ignored", n);
+      return;
+   }
+
+   // The state is the galaxy's values 1..n, stored as {[1]=..., ..., n=n}.
    gc::Value state = gc::Value::table();
    ReadStats st;
    for (int i = 1; i <= n; i++) {
       gc::Value v;
-      if (!read_lua(L, i, v, 1, st)) break;
+      if (!read_lua(L, first + i - 1, v, 1, st)) break;
       state.entries.push_back(gc::Entry{gc::Value::num((float)i), std::move(v)});
    }
    state.entries.push_back(gc::Entry{gc::Value::string("n"), gc::Value::num((float)n)});

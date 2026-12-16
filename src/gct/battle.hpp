@@ -1,7 +1,10 @@
 #pragma once
 
 // Battle handoff (Phase 6): lets the Lua scripts read the multiplayer session
-// this machine hosts and point the game's own invite path at the host's one.
+// this machine hosts and help a player's game join it from the server browser.
+
+#include <cstddef>
+#include <cstdint>
 
 struct lua_State;
 
@@ -31,9 +34,10 @@ bool battle_side_select_found();
 // known. The side select's choice is turned into it (see hooks.cpp).
 int battle_want_team();
 
-// Co-op GC battle: the team every player's start team is (1 or 2), else 0.
-int battle_start_team();
-
 // Every frame: in a co-op GC battle, writes the team as every player's start
 // team (if the field was found). Nothing otherwise.
 void battle_apply_start_team();
+
+// True if the first `len` bytes of the game function at `func` load `global`
+// (checked before relying on an address).
+bool battle_code_refers_to(uintptr_t func, uintptr_t global, size_t len);

@@ -13,6 +13,17 @@
 
 GCT_Log("mission.lua: mod " .. GCT_Version() .. ", ping -> " .. GCT_Ping())
 
+-- Script errors: the game reports a failed script through _ALERT, which
+-- writes nowhere we can read. They go to gct.log too (a menus start-up script
+-- that failed left the game with no menu movie, and it crashed).
+if not gct_stock_alert then
+   gct_stock_alert = _ALERT or function() end
+   _ALERT = function(msg)
+      GCT_Log("script error: " .. tostring(msg))
+      return gct_stock_alert(msg)
+   end
+end
+
 local kRespawnSeconds = 5
 local kWaitSeconds = 150 -- the most the host waits for players to load (a join may be tried 3 times)
 
@@ -34,6 +45,30 @@ if type(live) == "table" then
    local gone = {}
    local out = {} -- players who have left the end-of-battle stats
    local surrendered = {} -- co-op players who quit on purpose
+
+   -- The leader bonus turns on the hero part of the battle's network data on
+   -- the host. A player whose game had it off read the host's hero data as
+   -- other data and froze as the battle began (a player on the side with the
+   -- bonus). Players turn it on too, from the start of the battle.
+   -- Every machine sets it from the battle's bonuses as the battle opens, so
+   -- one left on from the last battle does not stay on.
+   -- The bonuses: the host's from the battle message it sent, a player's from
+   -- that message as received (before 0.9.28 a player's had none, so a
+   -- player's hero data stayed off and its game froze or crashed in battles
+   -- with the leader bonus).
+   local heroes_on = false
+   local bonuses = (type(live.msg) == "table" and live.msg.bonus) or live.bonus
+   if type(bonuses) == "table" then
+      for _, bonus in pairs(bonuses) do
+         if type(bonus) == "string" and string.find(bonus, "leader", 1, true) then
+            heroes_on = true
+         end
+      end
+   end
+   if GCT_BattleHeroesOn then
+      GCT_BattleHeroesOn(heroes_on)
+   end
+   heroes_on = heroes_on and not GCT_NetIsHost() -- the host's bonus keeps its own on
 
    local respawn_tries = 0
    local function set_respawn()
@@ -207,8 +242,12 @@ if type(live) == "table" then
    -- only side to click is this machine's faction (and spectate). Setting the
    -- choice alone lost to the mouse: passing over Auto just before the click
    -- made the game read Auto.
+   -- The unofficial v1.3 patch shows "fakeTeam1"/"fakeTeam2" instead on maps
+   -- with custom era sides (its Update turns a click on one into team1/team2),
+   -- so the other side's fake button is hidden too.
    local function hide_side_buttons(screen)
       local other = "team" .. (3 - my_team)
+      local other_fake = "fakeTeam" .. (3 - my_team)
       local found, hidden = {}, {}
       local function visit(t, depth, seen)
          if depth > 3 or seen[t] then
@@ -218,10 +257,11 @@ if type(live) == "table" then
          for key, v in pairs(t) do
             if type(v) == "table" then
                local tag = (type(v.tag) == "string" and v.tag) or (type(key) == "string" and key) or nil
-               if tag == "auto" or tag == other or tag == "team1" or tag == "team2" or tag == "spec" then
+               if tag == "auto" or tag == "team1" or tag == "team2" or tag == "spec" or
+                  tag == "fakeTeam1" or tag == "fakeTeam2" then
                   found[tag] = true
                end
-               if (tag == "auto" or tag == other) and IFObj_fnSetVis then
+               if (tag == "auto" or tag == other or tag == other_fake) and IFObj_fnSetVis then
                   IFObj_fnSetVis(v, nil)
                   hidden[tag] = true
                else
@@ -355,7 +395,7 @@ if type(live) == "table" then
    end
 
    if type(stock_quit_to_shell) == "function" then
-      ScriptCB_QuitToShell = function(a, b)
+      ScriptCB_QuitToShell = function(...)
          if GCT_NetIsHost() and surrender_since then
             return -- already leaving, once the players are out
          end
@@ -368,7 +408,7 @@ if type(live) == "table" then
                GCT_Log("battle: surrendered")
             end
          end
-         return stock_quit_to_shell(a, b)
+         return stock_quit_to_shell(unpack(arg))
       end
    end
 
@@ -555,13 +595,14 @@ if type(live) == "table" then
    end
    local stock_quit_from_stats = ScriptCB_QuitFromStats
    if type(stock_quit_from_stats) == "function" then
-      ScriptCB_QuitFromStats = function(a, b)
+      ScriptCB_QuitFromStats = function(...)
          stats_start()
          if not left and may_leave() and stock_quit_from_stats then
             left = true
             local quit = stock_quit_from_stats
             stock_quit_from_stats = nil
-            return leave_stats(function() return quit(a, b) end)
+            local args = arg
+            return leave_stats(function() return quit(unpack(args)) end)
          end
       end
    end
@@ -609,6 +650,9 @@ if type(live) == "table" then
          GCT_Log("battle: still in, " .. math.floor(now() - started) .. " s")
       end
       keep_side()
+      if heroes_on then
+         GCT_BattleHeroesOn() -- stays on (no-op once set)
+      end
       if begun then
          tend_ai_leaders()
          tend_human_leaders()
@@ -622,6 +666,14 @@ if type(live) == "table" then
             begun = true
             GCT_BattleHoldPregame(false)
             GCT_BattleEndPregame()
+            -- The tickets each side starts with, and the game's ticket
+            -- multiplier for these rules (a battle had more than expected).
+            if GetReinforcementCount then
+               local prefs = ScriptCB_GetNetGameDefaults and ScriptCB_GetNetGameDefaults()
+               GCT_Log("battle: tickets: team 1 " .. tostring(GetReinforcementCount(1)) .. ", team 2 " ..
+                       tostring(GetReinforcementCount(2)) .. "; conquest multiplier " ..
+                       tostring(type(prefs) == "table" and prefs.iCONMult) .. "%")
+            end
             if live.mode == "versus" and GCT_BattlePlayerTeamsCheck then
                GCT_BattlePlayerTeamsCheck() -- logs anyone whose side could not be set
             end

@@ -73,6 +73,22 @@ static void __cdecl h_HostChangePregame()
    o_HostChangePregame();
 }
 
+// GameMovie::Open(): reopens the menus' background movie as the menus finish
+// loading. If the menus' start-up script stopped before naming the movie (a
+// script error, logged as one), the game read a null file name and closed.
+// With no name the movie stays off instead; the menus work without it.
+using MovieOpen_t = void(__cdecl*)();
+static MovieOpen_t o_MovieOpen = nullptr;
+static void __cdecl h_MovieOpen()
+{
+   if (!*game_ptr<char* const*>(addr::GameMovie_sFilename)) {
+      log_line("Menus: no background movie was named (the menus' start-up script stopped early; "
+               "see the script error above). Going on without it.");
+      return;
+   }
+   o_MovieOpen();
+}
+
 // SpawnDisplay::GetTeamSelection: the side select's choice, read when it is
 // clicked (1 team 1, 2 team 2, 3 Auto, 4 spectate, 0 none). The choice is the
 // button the mouse was last over, so passing over the other side just before
@@ -232,8 +248,24 @@ static LuaHook g_lua_hooks[] = {
    {"ScriptCB_LoadMetagameState", addr::ScriptCB_LoadMetagameState, "Galactic Conquest load", lua_wrapper<3>, nullptr, lua_bridge_run_shell_early},
    {"ScriptCB_BeginLobby", addr::ScriptCB_BeginLobby, "host multiplayer game", lua_wrapper<4>, nullptr, nullptr},
    {"ScriptCB_LaunchLobby", addr::ScriptCB_LaunchLobby, "host starts match", lua_wrapper<5>, nullptr, nullptr},
-   {"ScriptCB_BeginJoinSpecial", addr::ScriptCB_BeginJoinSpecial, "join game by ID", lua_wrapper<6>, nullptr, nullptr},
 };
+
+// True if the saved Galactic Conquest state starts with the Remaster mod's
+// settings table. Reads the save without changing it (the game's load only
+// copies the stored values onto the stack).
+static bool remaster_settings_stored(lua_CFunction load, lua_State* L)
+{
+   const int top = lua::gettop(L);
+   const int n = load(L);
+   bool rema = false;
+   if (n > 0 && lua::type(L, top + 1) == addr::LUA_TTABLE) {
+      lua::pushstring(L, "isRemaDatabase");
+      lua::gettable(L, top + 1);
+      rema = lua::toboolean(L, -1) != 0;
+   }
+   lua::settop(L, top);
+   return rema;
+}
 
 static int call_lua_hook(int index, lua_State* L)
 {
@@ -246,7 +278,19 @@ static int call_lua_hook(int index, lua_State* L)
       log_line("Hook fired: %s (%s)", h.name, h.event);
       last_logged[index] = now ? now : 1;
    }
-   if (h.before) h.before(L);
+   // The Remaster mod stores its own settings through the Galactic Conquest
+   // save, in front of the galaxy (a table with isRemaDatabase set), and
+   // reads them back as the menus load. That read is not the galaxy opening,
+   // so the galaxy-load work waits for the real one.
+   if (index == 3 && h.before && remaster_settings_stored(h.original, L)) {
+      static bool noted = false;
+      if (!noted) {
+         log_line("Galactic Conquest load: the Remaster mod reading its settings; not the galaxy opening");
+         noted = true;
+      }
+   } else if (h.before) {
+      h.before(L);
+   }
    // A player back from an online battle does not apply the battle result
    // itself: the host's galaxy, with the result in it, is the one that counts.
    if (index == 1 && battle_forced_result()) {
@@ -377,6 +421,12 @@ void hooks_install(uintptr_t exe_base, const char* ini_path)
        (void*)h_HostChangePregame},
    };
    for (const NativeHook& h : native) install_native(h);
+   // Only if it really reads the movie's file name where expected.
+   if (battle_code_refers_to(addr::GameMovie_Open, addr::GameMovie_sFilename, 16)) {
+      install_native({"GameMovie::Open", addr::GameMovie_Open, (void**)&o_MovieOpen, (void*)h_MovieOpen});
+   } else {
+      log_line("Hook OFF: GameMovie::Open: not as expected");
+   }
    // Only if the side select's accept really calls it here.
    if (battle_side_select_found()) {
       install_native({"SpawnDisplay::GetTeamSelection", addr::SpawnDisplay_GetTeamSelection,

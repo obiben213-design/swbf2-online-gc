@@ -21,6 +21,7 @@ uint32_t g_slot_off = 0;
 bool g_pregame_ready = false;
 bool g_hold_pregame = false; // the host's "start now" is ignored
 bool g_hero_ready = false;    // the hero slots were found
+bool g_heroes_flag_ready = false; // the heroes-enabled flag was found
 bool g_sides_ready = false;   // the auto-assign setting was found
 int g_sides_lock = -1;        // last value written (-1 none)
 int g_want_team = 0;          // this machine's team in the battle (0 unknown)
@@ -136,7 +137,7 @@ int __cdecl GCT_BattleSession(lua_State* L)
 }
 
 // GCT_BattlePrepareJoin(): what a joining machine needs before it joins a
-// battle from the server list (as GCT_BattleJoin does for the invite path).
+// battle from the server list.
 int __cdecl GCT_BattlePrepareJoin(lua_State* /*L*/)
 {
    prepare_turret_pool();
@@ -176,41 +177,6 @@ int __cdecl GCT_BattleGalaxyState(lua_State* L)
       lua::pushnil(L);
    }
    return 4;
-}
-
-// GCT_BattleJoin(id): sets the game's invite target to session `id` (a decimal
-// string from the host). The stock join path then connects to it. Returns true
-// if the id was valid and set.
-int __cdecl GCT_BattleJoin(lua_State* L)
-{
-   const char* text = lua::tostring(L, 1);
-   uint64_t id = 0;
-   bool ok = g_ready && text && text[0];
-   size_t n = 0;
-   for (; ok && text[n]; n++) {
-      const char c = text[n];
-      if (c < '0' || c > '9' || n >= 20) {
-         ok = false;
-         break;
-      }
-      const uint64_t next = id * 10 + (uint64_t)(c - '0');
-      if (next / 10 != id) {
-         ok = false; // overflow
-         break;
-      }
-      id = next;
-   }
-   ok = ok && id != 0;
-   if (ok) {
-      memcpy(game_ptr<void*>(addr::NetSetup_mSpecialJoinAddress), &id, sizeof(id));
-      *game_ptr<volatile uint8_t*>(addr::NetSetup_mSpecialJoinValid) = 1;
-      log_line("Battle: joining session %llu through the game's invite path", (unsigned long long)id);
-      prepare_turret_pool();
-   } else {
-      log_line("Battle: ignored a bad session id");
-   }
-   lua::pushboolean(L, ok ? 1 : 0);
-   return 1;
 }
 
 // GCT_BattleIgnoreResult(on): while on, ScriptCB_GetLastBattleVictory reads -1
@@ -317,6 +283,30 @@ int __cdecl GCT_BattleSetAIHero(lua_State* L)
 }
 
 
+
+// GCT_BattleHeroesOn(): a player's game, in a battle where a side has the
+// leader bonus. Turns on the hero part of the battle's network data, as the
+// leader bonus does on the host, so both read and write the same packets.
+// Returns true if it is on.
+int __cdecl GCT_BattleHeroesOn(lua_State* L)
+{
+   if (!g_heroes_flag_ready) {
+      lua::pushboolean(L, 0);
+      return 1;
+   }
+   // GCT_BattleHeroesOn(false): off, at the start of a battle without the
+   // leader bonus (a flag left on from the last battle would read data the
+   // host does not send).
+   const bool on = lua::gettop(L) < 1 || lua::toboolean(L, 1);
+   bool* flag = game_ptr<bool*>(addr::netHeroesEnabled);
+   if (*flag != on) {
+      *flag = on;
+      log_line("Battle: hero data turned %s here (%s)", on ? "on" : "off",
+               on ? "a side has the leader bonus" : "no side has the leader bonus");
+   }
+   lua::pushboolean(L, on ? 1 : 0);
+   return 1;
+}
 
 // GCT_BattleSetHeroPlayer(team, peer): host only. Gives the team's unlocked,
 // empty hero slot to that player, by their entry in the game's player table.
@@ -444,6 +434,11 @@ int __cdecl GCT_BattleReady(lua_State* L)
 
 } // namespace
 
+bool battle_code_refers_to(uintptr_t func, uintptr_t global, size_t len)
+{
+   return code_refers_to(func, global, len);
+}
+
 // GCT_BattlePlayerTeam(peer, team): in versus, that player's side on the
 // battle map (1 or 2). GCT_BattlePlayerTeam() clears every one.
 int __cdecl GCT_BattlePlayerTeam(lua_State* L)
@@ -550,11 +545,6 @@ int __cdecl GCT_BattlePlayerTeamsCheck(lua_State* L)
 int battle_want_team()
 {
    return g_want_team;
-}
-
-int battle_start_team()
-{
-   return g_want_all ? g_want_team : 0;
 }
 
 
@@ -680,9 +670,7 @@ bool battle_side_select_found()
 
 bool battle_init()
 {
-   g_ready = code_refers_to(addr::NetMatch_GetSessionId, addr::netCreatedLobbyId, 32) &&
-             code_refers_to(addr::NetSetup_GetSpecialJoinAddress, addr::NetSetup_mSpecialJoinAddress, 48) &&
-             code_refers_to(addr::NetSetup_GetSpecialJoinValid, addr::NetSetup_mSpecialJoinValid, 16);
+   g_ready = code_refers_to(addr::NetMatch_GetSessionId, addr::netCreatedLobbyId, 32);
    g_galaxy_ready = code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netLobbyState, 64) &&
                     code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netEnteredLobbyId, 64) &&
                     code_refers_to(addr::Galaxy_OnLobbyEntered, addr::netConnectState, 64);
@@ -710,7 +698,10 @@ bool battle_init()
    g_hero_ready = code_refers_to(leader, addr::netHeroUnlocked, 256) && code_refers_to(leader, addr::netHeroPlayerID, 256) &&
                   code_refers_to(leader, addr::netHeroAIID, 256) && code_refers_to(leader, addr::netHeroFirstUnlocked, 256);
    log_line("Battle AI leader bonus: %s", g_hero_ready ? "available" : "not available (hero slots not found)");
-   g_sides_ready = code_refers_to(addr::GameLoop_GetCanSwitchSides, addr::netAutoAssignTeams, 32) &&
+   g_heroes_flag_ready = code_refers_to(leader, addr::netHeroesEnabled, 256) &&
+                         code_refers_to(addr::AloHeroData_Read, addr::netHeroesEnabled, 24);
+   log_line("Battle hero data for players: %s", g_heroes_flag_ready ? "available" : "not available (flag not found)");
+   g_sides_ready = code_refers_to(addr::GameLoop_GetCanSwitchSides, addr::netAutoAssignTeams, 64) &&
                    code_refers_to(addr::ScriptCB_GetAutoAssignTeams, addr::netAutoAssignTeams, 32);
    log_line("Battle side lock: %s", g_sides_ready ? "available" : "not available (setting not found)");
    if (find_start_team_field()) {
@@ -745,7 +736,6 @@ bool battle_init()
 void battle_register(lua_State* L)
 {
    lua::set_global_function(L, "GCT_BattleSession", GCT_BattleSession);
-   lua::set_global_function(L, "GCT_BattleJoin", GCT_BattleJoin);
    lua::set_global_function(L, "GCT_BattleTableHas", GCT_BattleTableHas);
    lua::set_global_function(L, "GCT_BattleTableLog", GCT_BattleTableLog);
    lua::set_global_function(L, "GCT_BattleGalaxyState", GCT_BattleGalaxyState);
@@ -762,6 +752,7 @@ void battle_register(lua_State* L)
    lua::set_global_function(L, "GCT_BattleHero", GCT_BattleHero);
    lua::set_global_function(L, "GCT_BattleSetAIHero", GCT_BattleSetAIHero);
    lua::set_global_function(L, "GCT_BattleSetHeroPlayer", GCT_BattleSetHeroPlayer);
+   lua::set_global_function(L, "GCT_BattleHeroesOn", GCT_BattleHeroesOn);
    lua::set_global_function(L, "GCT_BattleRealResult", GCT_BattleRealResult);
    lua::set_global_function(L, "GCT_BattleForceResult", GCT_BattleForceResult);
 }

@@ -345,9 +345,4 @@ function gct_on_frame()
    end
 end
 
--- For tests.
-function gct_chat_typing()
-   return typing
-end
-
 GCT_Log("chat: ready (T to chat on the galaxy and in the waiting room)")

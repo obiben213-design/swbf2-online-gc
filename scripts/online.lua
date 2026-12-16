@@ -55,11 +55,15 @@ if not needed({ "NewIFShellScreen", "NewIFContainer", "NewIFText", "AddVerticalB
 end
 
 -- The host's settings for this session (read by shell.lua).
-local kModes = { "coop", "versus" }
-local kModeNames = { coop = "Co-op", versus = "Versus" }
-local kPrivacy = { "friends", "public", "code" }
-local kPrivacyNames = { friends = "Friends only", public = "Public", code = "Join code only" }
-local kAfk = { 120, 180, 300, 600 }
+-- Fixed lists and labels, kept in one table: Lua 5.0 allows only 100 locals
+-- in a file's main body.
+local K = {}
+
+K.kModes = { "coop", "versus" }
+K.kModeNames = { coop = "Co-op", versus = "Versus" }
+K.kPrivacy = { "friends", "public", "code" }
+K.kPrivacyNames = { friends = "Friends only", public = "Public", code = "Join code only" }
+K.kAfk = { 120, 180, 300, 600 }
 
 local function settings()
    local s = GCT_KeepGet("host_settings")
@@ -130,7 +134,11 @@ local function enter_screen(this, bFwd, layout)
 end
 
 local function accept_ok(this)
-   if gShellScreen_fnDefaultInputAccept and gShellScreen_fnDefaultInputAccept(this) then
+   -- A list page (the Remaster mod's Galactic Conquest page) acts on its
+   -- entries itself and leaves the default to last, as that mod's own page
+   -- does: the default takes a click on a list entry and would stop here.
+   local is_list = type(this) == "table" and type(this.buttons) ~= "table" and type(this.datalist) == "table"
+   if not is_list and gShellScreen_fnDefaultInputAccept and gShellScreen_fnDefaultInputAccept(this) then
       return false
    end
    if ifelm_shellscreen_fnPlaySound then
@@ -240,9 +248,9 @@ end
 local hub_layout = new_layout("ifs.meta.title", { "rejoin", "find", "browse", "code", "friend", "host" })
 local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "players", "afk", "open" })
 local room_layout = new_layout("ifs.meta.title", { "start", "side", "leave" })
-local kFriendButtons = 8
+K.kFriendButtons = 8
 local friend_tags = {}
-for i = 1, kFriendButtons do
+for i = 1, K.kFriendButtons do
    friend_tags[i] = "f" .. i
 end
 table.insert(friend_tags, "refresh")
@@ -267,10 +275,10 @@ local function room_refresh(this)
    end
    local head
    if host then
-      head = "Your game: " .. (kModeNames[s.mode] or s.mode) .. ", " .. (kPrivacyNames[s.privacy] or s.privacy) ..
+      head = "Your game: " .. (K.kModeNames[s.mode] or s.mode) .. ", " .. (K.kPrivacyNames[s.privacy] or s.privacy) ..
              ", up to " .. s.players .. " players"
    elseif mode then
-      head = "Waiting for the host (" .. (kModeNames[mode] or "?") .. ")"
+      head = "Waiting for the host (" .. (K.kModeNames[mode] or "?") .. ")"
    else
       head = "Joining..."
    end
@@ -415,8 +423,8 @@ local opts_from_find -- the settings were opened by Find Match finding nothing
 
 local function opts_refresh(this)
    local s = settings()
-   set_label(this, "mode", "Mode: " .. (kModeNames[s.mode] or s.mode))
-   set_label(this, "privacy", "Who can join: " .. (kPrivacyNames[s.privacy] or s.privacy))
+   set_label(this, "mode", "Mode: " .. (K.kModeNames[s.mode] or s.mode))
+   set_label(this, "privacy", "Who can join: " .. (K.kPrivacyNames[s.privacy] or s.privacy))
    set_label(this, "players", "Players: <  " .. s.players .. "  >   (up to 16)")
    set_label(this, "afk", "Idle time before passing the turn: " .. math.floor(s.afk / 60) .. " min")
    set_label(this, "open", "Open the game")
@@ -431,11 +439,11 @@ function gct_opts_step(this, dir)
    if this.CurButton == "players" then
       s.players = math.max(2, math.min(16, (s.players or 4) + dir))
    elseif this.CurButton == "mode" then
-      s.mode = next_in(kModes, s.mode, dir < 0)
+      s.mode = next_in(K.kModes, s.mode, dir < 0)
    elseif this.CurButton == "privacy" then
-      s.privacy = next_in(kPrivacy, s.privacy, dir < 0)
+      s.privacy = next_in(K.kPrivacy, s.privacy, dir < 0)
    elseif this.CurButton == "afk" then
-      s.afk = next_in(kAfk, s.afk, dir < 0)
+      s.afk = next_in(K.kAfk, s.afk, dir < 0)
    else
       return
    end
@@ -464,13 +472,13 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
       end
       local s = settings()
       if this.CurButton == "mode" then
-         s.mode = next_in(kModes, s.mode)
+         s.mode = next_in(K.kModes, s.mode)
       elseif this.CurButton == "privacy" then
-         s.privacy = next_in(kPrivacy, s.privacy)
+         s.privacy = next_in(K.kPrivacy, s.privacy)
       elseif this.CurButton == "players" then
          s.players = (s.players >= 16) and 2 or (s.players + 1)
       elseif this.CurButton == "afk" then
-         s.afk = next_in(kAfk, s.afk)
+         s.afk = next_in(K.kAfk, s.afk)
       elseif this.CurButton == "open" then
          -- Opened from Find Match and public: other players' Find Match can
          -- join it (and two such games become one).
@@ -508,7 +516,7 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
 
 local function friends_refresh(this)
    friend_list = GCT_NetFriendGames and GCT_NetFriendGames() or {}
-   for i = 1, kFriendButtons do
+   for i = 1, K.kFriendButtons do
       local f = friend_list[i]
       this.buttons["f" .. i].hidden = not f
       if f then
@@ -561,9 +569,9 @@ gct_mp_friends = make_screen("gct_mp_friends", friends_layout, 0, {
 -- listed: only its code's hash is published, and the host checks the code
 -- itself when a player joins.
 
-local kEras = { "any", "cw", "gcw" }
-local kEraNames = { any = "Any", cw = "Clone Wars", gcw = "Galactic Civil War" }
-local kFindModes = { "any", "coop", "versus" }
+K.kEras = { "any", "cw", "gcw" }
+K.kEraNames = { any = "Any", cw = "Clone Wars", gcw = "Galactic Civil War" }
+K.kFindModes = { "any", "coop", "versus" }
 
 -- Joins a found game and opens the waiting room; `code` is sent to the host
 -- once connected (code-only games).
@@ -604,15 +612,15 @@ local function fits(g, mode, era)
 end
 
 local function game_label(g)
-   local era = kEraNames[g.era or ""] or "era not picked yet"
-   return safe_text(g.name, 18) .. "  -  " .. (kModeNames[g.mode or ""] or "?") .. ", " .. era .. ", " ..
+   local era = K.kEraNames[g.era or ""] or "era not picked yet"
+   return safe_text(g.name, 18) .. "  -  " .. (K.kModeNames[g.mode or ""] or "?") .. ", " .. era .. ", " ..
           (g.members or 0) .. "/" .. (g.max or 0) .. ((g.state == "playing") and ", playing" or "")
 end
 
 -- The browser: public games, refreshed on entering and on Refresh.
-local kBrowseRows = 8
+K.kBrowseRows = 8
 local browse_tags = {}
-for i = 1, kBrowseRows do
+for i = 1, K.kBrowseRows do
    browse_tags[i] = "g" .. i
 end
 table.insert(browse_tags, "refresh")
@@ -621,7 +629,7 @@ local browse_list = {}
 local browse_searching
 
 local function browse_show(this)
-   for i = 1, kBrowseRows do
+   for i = 1, K.kBrowseRows do
       local g = browse_list[i]
       this.buttons["g" .. i].hidden = not g
       if g then
@@ -660,7 +668,7 @@ gct_mp_browse = make_screen("gct_mp_browse", browse_layout, 0, {
             browse_searching = nil
             browse_list = {}
             for _, g in ipairs(found) do
-               if fits(g) and table.getn(browse_list) < kBrowseRows then
+               if fits(g) and table.getn(browse_list) < K.kBrowseRows then
                   table.insert(browse_list, g)
                end
             end
@@ -702,8 +710,8 @@ end
 
 local function find_refresh(this, note)
    local f = find_settings()
-   set_label(this, "mode", "Mode: " .. (f.mode == "any" and "Any" or kModeNames[f.mode]))
-   set_label(this, "era", "Era: " .. kEraNames[f.era])
+   set_label(this, "mode", "Mode: " .. (f.mode == "any" and "Any" or K.kModeNames[f.mode]))
+   set_label(this, "era", "Era: " .. K.kEraNames[f.era])
    set_label(this, "go", find_state and "Searching..." or "Find Match")
    set_title(this, note or "Find Match")
    relayout(this, find_layout)
@@ -766,9 +774,9 @@ gct_mp_find = make_screen("gct_mp_find", find_layout, 0, {
       end
       local f = find_settings()
       if this.CurButton == "mode" then
-         f.mode = next_in(kFindModes, f.mode)
+         f.mode = next_in(K.kFindModes, f.mode)
       elseif this.CurButton == "era" then
-         f.era = next_in(kEras, f.era)
+         f.era = next_in(K.kEras, f.era)
       elseif this.CurButton == "go" and not find_state then
          if GCT_NetFindLobbies and GCT_NetFindLobbies("gct_listed", "1") then
             find_state = "searching"
@@ -934,9 +942,125 @@ gct_mp_online = make_screen("gct_mp_online", hub_layout, 0, {
 local code_waiting = {}
 local code_kicked = {} -- disconnected for the code (no "left" notice for them)
 
+-- Content checks (one table, for the same 100-local limit).
+local content = {}
+
+-- What add-on content this machine's game has: the unofficial v1.3 patch,
+-- the galaxies on the Galactic Conquest page, and the patch's battle modes.
+-- A player whose game differs from the host's may be sent to a battle mode
+-- or galaxy their game cannot load, so both are told.
+function content.info()
+   local uop = type(custom_GetGCButtonList) == "function"
+   local gc = {}
+   local layout = ifs_sp_gc_vbutton_layout
+   if type(layout) == "table" and type(layout.buttonlist) == "table" then
+      for i = 1, table.getn(layout.buttonlist) do
+         local b = layout.buttonlist[i]
+         if type(b) == "table" and type(b.tag) == "string" and string.sub(b.tag, 1, 4) ~= "gct_" then
+            table.insert(gc, b.tag)
+         end
+      end
+   end
+   local modes = {}
+   if type(custom_GetFreeformBattleModeList) == "function" then
+      local ok, list = pcall(custom_GetFreeformBattleModeList)
+      if ok and type(list) == "table" then
+         for i = 1, table.getn(list) do
+            if type(list[i]) == "table" and type(list[i].tag) == "string" then
+               table.insert(modes, list[i].tag)
+            end
+         end
+      end
+   end
+   -- Bonus cards are kept by their place in this list (the Remaster mod adds
+   -- one at the front); a player whose list differs translates by name.
+   local cards = {}
+   if type(ifs_purchase_tech_table_freeform) == "table" then
+      for i = 1, table.getn(ifs_purchase_tech_table_freeform) do
+         local c = ifs_purchase_tech_table_freeform[i]
+         table.insert(cards, type(c) == "table" and tostring(c.bonus or c.name or "?") or "?")
+      end
+   end
+   local rema = type(swbf2Remaster_settingsManager) == "function"
+   return { uop = uop, rema = rema, gc = safe_text(table.concat(gc, ","), 300),
+            modes = safe_text(table.concat(modes, ","), 300), cards = safe_text(table.concat(cards, ","), 300) }
+end
+
+-- The differences between two content_info tables, as short lines.
+function content.diff(host, mine)
+   local lines = {}
+   if host.uop ~= mine.uop then
+      table.insert(lines, host.uop and "The host has the unofficial v1.3 patch; you do not."
+                                    or "You have the unofficial v1.3 patch; the host does not.")
+   end
+   if host.rema ~= mine.rema then
+      table.insert(lines, host.rema and "The host has the Remaster mod; you do not."
+                                     or "You have the Remaster mod; the host does not.")
+   end
+   -- Bonus cards are matched by name, and online battles are always
+   -- Conquest, so different cards or modes need no note.
+   if host.gc ~= mine.gc then
+      table.insert(lines, "Your Galactic Conquest galaxies differ from the host's.")
+   end
+   return lines
+end
+
+-- Content sent by another machine, made safe (no Lua from peers, bounded).
+function content.from(m)
+   local function text(v)
+      return type(v) == "string" and safe_text(v, 300) or ""
+   end
+   return { uop = m.uop == true, rema = m.rema == true, gc = text(m.gc), modes = text(m.modes), cards = text(m.cards) }
+end
+
+function content.message(kind)
+   local c = content.info()
+   return { kind = kind, uop = c.uop, rema = c.rema, gc = c.gc, modes = c.modes, cards = c.cards }
+end
+
 local shell_on_message = gct_on_gc_message
 function gct_on_gc_message(from, m)
-   if type(m) == "table" and m.kind == "code" then
+   if type(m) == "table" and m.kind == "content" then
+      -- Host: a player's add-on content, sent once as they join.
+      if GCT_NetIsHost() then
+         local lines = content.diff(content.info(), content.from(m))
+         if table.getn(lines) > 0 then
+            log(GCT_NetName(from) .. "'s game content differs from this one: " .. table.concat(lines, " "))
+            if gct_chat_note then
+               gct_chat_note(safe_text(GCT_NetName(from), 24) .. "'s mods differ from yours; this game's are used.")
+            end
+         end
+         if table.getn(lines) > 0 or content.from(m).cards ~= content.info().cards then
+            GCT_GcSend(from, content.message("content_diff"))
+         end
+      end
+      return
+   elseif type(m) == "table" and m.kind == "content_diff" then
+      -- Player: the host's content, sent because it differs from this game's.
+      if not GCT_NetIsHost() and from == room_host then
+         local host = content.from(m)
+         -- The host's card list, for matching bonus cards by name (gct_cards).
+         local names = {}
+         for name in string.gfind(host.cards, "[^,]+") do
+            table.insert(names, name)
+         end
+         if table.getn(names) > 0 and host.cards ~= content.info().cards then
+            GCT_KeepSet("host_cards", names)
+            log("the host's bonus cards are numbered differently; matching them by name")
+         end
+         local lines = content.diff(host, content.info())
+         for i = 1, table.getn(lines) do
+            log(lines[i])
+            if gct_chat_note then
+               gct_chat_note(lines[i])
+            end
+         end
+         if table.getn(lines) > 0 and gct_chat_note then
+            gct_chat_note("The host's galaxy and bonus cards are used here.")
+         end
+      end
+      return
+   elseif type(m) == "table" and m.kind == "code" then
       if GCT_NetIsHost() and code_waiting[from] then
          code_waiting[from] = nil
          if type(m.code) == "string" and GCT_NetSameCode(m.code, GCT_KeepGet("join_code") or "") then
@@ -993,7 +1117,6 @@ function gct_on_net_event(kind, peer, text)
       local theirs = safe_text(text, 16)
       if GCT_NetIsHost() then
          log(GCT_NetName(peer) .. " has mod " .. theirs .. ", this game needs " .. GCT_Version() .. "; disconnecting")
-         GCT_GcSend(peer, { kind = "version", need = GCT_Version() })
          gct_version_kick[peer] = 20
          code_kicked[peer] = true -- no "left the game" notice for them
       else
@@ -1038,6 +1161,7 @@ function gct_on_net_event(kind, peer, text)
          join_code_sent = true
          join_code_pending = nil
       end
+      GCT_GcSend(peer, content.message("content")) -- after the code, which the host checks first
    elseif not GCT_NetIsHost() and kind == "left" and (peer == room_host or room_host == nil) then
       local wrong_code = join_code_sent and not gct_room
       room_note = wrong_code and "Wrong code, or the game closed." or "The host left the game."
@@ -1063,13 +1187,13 @@ end
 -- where the host's side starts ahead.
 -- The host's side in an even split: the setup's first faction (Rebels,
 -- Republic), its second (Empire, CIS), or chosen at random.
-local kEven = {
+K.kEven = {
    gct_even_gcw = { short = "GCW", sides = { "Rebels", "Empire" }, start = "ifs_freeform_start_gcw" },
    gct_even_cw = { short = "CW", sides = { "Republic", "CIS" }, start = "ifs_freeform_start_cw" },
 }
-local kSides = { "first", "second", "random" }
-local kSideNames = { first = "Rebels/Republic", second = "Empire/CIS", random = "random" }
-local kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_even_side", "gct_online" }
+K.kSides = { "first", "second", "random" }
+K.kSideNames = { first = "Rebels/Republic", second = "Empire/CIS", random = "random" }
+K.kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_even_side", "gct_online" }
 
 local function even_side()
    local s = GCT_KeepGet("even_side")
@@ -1082,40 +1206,162 @@ end
 -- The page's buttons are a fixed width: labels stay within about 24
 -- characters, like the stock galaxy names.
 local function even_label(tag)
-   local e = kEven[tag]
+   local e = K.kEven[tag]
    local side = even_side()
    local you = (side == "random") and "random" or e.sides[(side == "second") and 2 or 1]
    return e.short .. " even split: " .. you
-end
-
-local function set_own_labels(this)
-   local b = this.buttons
-   for tag, _ in pairs(kEven) do
-      if b[tag] then
-         RoundIFButtonLabel_fnSetUString(b[tag], U(even_label(tag)))
-      end
-   end
-   if b.gct_even_side then
-      RoundIFButtonLabel_fnSetUString(b.gct_even_side, U("Side: " .. kSideNames[even_side()]))
-   end
-   if b.gct_online then
-      RoundIFButtonLabel_fnSetUString(b.gct_online, U("Online Galactic Conquest"))
-   end
 end
 
 local function choosing_galaxy()
    return room_started and GCT_NetIsHost() and true or false
 end
 
+-- The Remaster mod replaces the page's buttons with a scrolling list filled
+-- from ifs_sp_gc_main.datalist ({tag, string} entries; a string that is not a
+-- localization key is shown as written). On that page the mod's entries are
+-- list entries, rebuilt whenever they change.
+local function page_is_list(this)
+   return type(this) == "table" and type(this.buttons) ~= "table" and type(this.datalist) == "table" and
+          type(this.buttonlist) == "table"
+end
+
+local function own_label(tag)
+   if K.kEven[tag] then
+      return even_label(tag)
+   elseif tag == "gct_even_side" then
+      return "Side: " .. K.kSideNames[even_side()]
+   end
+   return "Online Galactic Conquest"
+end
+
+-- Remaster sizes the list to the screen (7 rows at 600 lines tall) and the
+-- page cannot scroll it, so entries past the last row could not be reached.
+-- The list gets more rows, made by its own row maker below the last one, and
+-- moves up by half the added height to stay centred. Its scroll bar goes, as
+-- every entry now shows.
+local function grow_list(this, want)
+   local bl = this.buttonlist
+   local lay = bl.Layout
+   if type(lay) ~= "table" or type(lay.CreateFn) ~= "function" or type(lay.showcount) ~= "number" or
+      want <= lay.showcount or want > 16 or not AddIFObjContainer then
+      return
+   end
+   local first, last
+   for k, v in pairs(bl) do
+      if type(k) == "number" and type(v) == "table" then
+         first = (first and first < k) and first or k
+         last = (last and last > k) and last or k
+      end
+   end
+   local a, b = first and bl[last - 1], last and bl[last]
+   if not (a and b and last - first + 1 == lay.showcount and type(a.y) == "number" and type(b.y) == "number") then
+      log("the Galactic Conquest list is not as expected; it keeps " .. tostring(lay.showcount) .. " rows")
+      return
+   end
+   local step = b.y - a.y
+   local added = want - lay.showcount
+   for i = 1, added do
+      local row = lay.CreateFn({ x = 0, y = 0, width = lay.width, height = lay.yHeight, iIdx = last + i,
+                                 listboxlayout = lay })
+      row.x = b.x
+      row.y = b.y + step * i
+      row.bHotspot, row.fHotspotX, row.fHotspotW = b.bHotspot, b.fHotspotX, b.fHotspotW
+      row.fHotspotY, row.fHotspotH = b.fHotspotY, b.fHotspotH
+      bl[last + i] = row
+      AddIFObjContainer(row, "ifs_sp_gc_main.buttonlist." .. (last + i))
+   end
+   lay.showcount = want
+   lay.FirstShownIdx = 1
+   if IFObj_fnSetPos and type(bl.y) == "number" then
+      IFObj_fnSetPos(bl, bl.x, bl.y - step * added / 2)
+   end
+   if IFObj_fnSetVis then
+      if bl.sliderbg then IFObj_fnSetVis(bl.sliderbg, nil) end
+      if bl.sliderfg then IFObj_fnSetVis(bl.sliderfg, nil) end
+   end
+   log("the Galactic Conquest list has " .. want .. " rows (was " .. (want - added) .. ")")
+end
+
+-- Puts the mod's entries in the list (the ones this moment shows), after the
+-- game's own, and redraws the list if it has been drawn.
+local function fill_list(this)
+   local keep = {}
+   for i = 1, table.getn(this.datalist) do
+      local item = this.datalist[i]
+      if not (type(item) == "table" and type(item.tag) == "string" and string.sub(item.tag, 1, 4) == "gct_") then
+         table.insert(keep, item)
+      end
+   end
+   local choosing = choosing_galaxy()
+   local even = choosing and settings().mode == "versus"
+   for i = 1, table.getn(K.kOwnButtons) do
+      local tag = K.kOwnButtons[i]
+      local shown = (tag == "gct_online" and not choosing) or (tag ~= "gct_online" and even)
+      if shown then
+         table.insert(keep, { tag = tag, string = own_label(tag) })
+      end
+   end
+   for i = table.getn(this.datalist), 1, -1 do
+      table.remove(this.datalist, i)
+   end
+   for i = 1, table.getn(keep) do
+      table.insert(this.datalist, keep[i])
+   end
+   if this.buttonlist.Layout and ListManager_fnFillContents then
+      grow_list(this, table.getn(this.datalist))
+      ListManager_fnFillContents(this.buttonlist, this.datalist)
+      -- Remaster's row filler hides a row with no entry and never shows it
+      -- again, so rows empty when the page first opened (7 entries) stayed
+      -- hidden once the galaxy choice added more. Each row with an entry is
+      -- shown, every fill.
+      if IFObj_fnSetVis then
+         local first
+         for k, v in pairs(this.buttonlist) do
+            if type(k) == "number" and type(v) == "table" and (not first or k < first) then
+               first = k
+            end
+         end
+         local n = table.getn(this.datalist)
+         for k, v in pairs(this.buttonlist) do
+            if first and type(k) == "number" and type(v) == "table" and k - first < n then
+               IFObj_fnSetVis(v, true)
+            end
+         end
+      end
+   end
+end
+
+local function set_own_labels(this)
+   if page_is_list(this) then
+      return fill_list(this)
+   end
+   local b = this.buttons
+   for tag, _ in pairs(K.kEven) do
+      if b[tag] then
+         RoundIFButtonLabel_fnSetUString(b[tag], U(even_label(tag)))
+      end
+   end
+   if b.gct_even_side then
+      RoundIFButtonLabel_fnSetUString(b.gct_even_side, U("Side: " .. K.kSideNames[even_side()]))
+   end
+   if b.gct_online then
+      RoundIFButtonLabel_fnSetUString(b.gct_online, U("Online Galactic Conquest"))
+   end
+end
+
+
 -- Sets which of the page's buttons show; the page's own refresh does the rest.
 local function gc_page_flags(this)
+   if page_is_list(this) then
+      return fill_list(this)
+   end
    local b = this.buttons
    local choosing = choosing_galaxy()
    local even = choosing and settings().mode == "versus"
    if b.gct_online then
       b.gct_online.hidden = choosing or nil
    end
-   for tag, _ in pairs(kEven) do
+   for tag, _ in pairs(K.kEven) do
       if b[tag] then
          b[tag].hidden = (not even) or nil
       end
@@ -1127,6 +1373,9 @@ local function gc_page_flags(this)
 end
 
 local function gc_page_refresh(this)
+   if page_is_list(this) then
+      return fill_list(this)
+   end
    gc_page_flags(this)
    this.CurButton = ShowHideVerticalButtons(this.buttons, ifs_sp_gc_vbutton_layout) or this.CurButton
    SetCurButton(this.CurButton)
@@ -1136,26 +1385,42 @@ gct_gc_page_refresh = gc_page_refresh
 local function add_gc_button()
 
    local screen, layout = ifs_sp_gc_main, ifs_sp_gc_vbutton_layout
-   if type(screen) ~= "table" or type(screen.buttons) ~= "table" or type(layout) ~= "table" or
-      type(layout.buttonlist) ~= "table" then
+   local as_list = page_is_list(screen)
+   if not as_list and (type(screen) ~= "table" or type(screen.buttons) ~= "table" or type(layout) ~= "table" or
+      type(layout.buttonlist) ~= "table") then
       log("the Galactic Conquest page was not found; no online button there")
       return
    end
-   if screen.buttons.gct_online then
+   if as_list then
+      if screen.gct_list_ready then
+         return
+      end
+      screen.gct_list_ready = true
+      -- The page fills its list as it opens: the mod's entries go in first.
+      local stock_enter = screen.Enter
+      screen.Enter = function(this, a, b, c)
+         fill_list(this)
+         local r = stock_enter(this, a, b, c)
+         fill_list(this) -- the list is drawn now: sized and filled again
+         return r
+      end
+      fill_list(screen)
+   elseif screen.buttons.gct_online then
       return
    end
    -- Built by the stock helper on a scratch container (so they look like the
    -- others), then created under the page's buttons by name.
+   if not as_list then
    local list = {}
-   for i = 1, table.getn(kOwnButtons) do
-      list[i] = { tag = kOwnButtons[i], string = "ifs.meta.title" }
+   for i = 1, table.getn(K.kOwnButtons) do
+      list[i] = { tag = K.kOwnButtons[i], string = "ifs.meta.title" }
    end
    local scratch = {}
    AddVerticalButtons(scratch, { width = layout.width, font = layout.font, ySpacing = layout.ySpacing,
                                  flashy = layout.flashy, nocreatebackground = layout.nocreatebackground,
                                  buttonlist = list })
-   for i = 1, table.getn(kOwnButtons) do
-      local tag = kOwnButtons[i]
+   for i = 1, table.getn(K.kOwnButtons) do
+      local tag = K.kOwnButtons[i]
       local button = scratch[tag]
       if type(button) ~= "table" then
          log("could not build the online buttons")
@@ -1164,6 +1429,7 @@ local function add_gc_button()
       screen.buttons[tag] = button
       AddIFObjContainer(button, "ifs_sp_gc_main.buttons." .. tag)
       table.insert(layout.buttonlist, { tag = tag, string = "ifs.meta.title" })
+   end
    end
    set_own_labels(screen)
    gc_page_flags(screen)
@@ -1178,6 +1444,9 @@ local function add_gc_button()
 
    local stock_accept = screen.Input_Accept
    screen.Input_Accept = function(this, a, b)
+      if page_is_list(this) then
+         log("Galactic Conquest page (list) pressed: " .. tostring(this.CurButton))
+      end
       if this.CurButton == "gct_online" then
          if accept_ok(this) then
             push(gct_mp_online)
@@ -1186,15 +1455,17 @@ local function add_gc_button()
       end
       if this.CurButton == "gct_even_side" then
          if accept_ok(this) then
-            GCT_KeepSet("even_side", next_in(kSides, even_side()))
+            GCT_KeepSet("even_side", next_in(K.kSides, even_side()))
             set_own_labels(this)
             gc_page_refresh(this)
             this.CurButton = "gct_even_side"
-            SetCurButton("gct_even_side")
+            if not page_is_list(this) then
+               SetCurButton("gct_even_side")
+            end
          end
          return
       end
-      local even = kEven[this.CurButton]
+      local even = K.kEven[this.CurButton]
       if even then
          -- The page's own path for its first galaxy, with that galaxy's setup
          -- swapped for the even split for this one press.

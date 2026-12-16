@@ -52,7 +52,6 @@ constexpr uintptr_t ScriptCB_SaveMetagameState = 0x0058A1A0;    // GC state save
 constexpr uintptr_t ScriptCB_LoadMetagameState = 0x0058A1C0;    // GC state loaded (D)
 constexpr uintptr_t ScriptCB_BeginLobby = 0x00591F30;           // host a multiplayer game (D)
 constexpr uintptr_t ScriptCB_LaunchLobby = 0x00592860;          // host starts the match (D)
-constexpr uintptr_t ScriptCB_BeginJoinSpecial = 0x00594E00;     // join a game by session ID (D)
 
 // ---- Lua 5.0.2 API inside the .exe (all __cdecl, as BF2GameExt calls them) ---
 // Numbers are float in this build (LUA_NUMBER), so pass IDs as strings.
@@ -79,7 +78,6 @@ constexpr uintptr_t lua_pushnumber = 0x0069C060; // takes float (D, B)
 constexpr uintptr_t lua_dobuffer = 0x0069B700;   // load + pcall, errors go to _ALERT (D lauxlib.cpp, B)
 
 constexpr int LUA_GLOBALSINDEX = -10001;
-constexpr int LUA_REGISTRYINDEX = -10000;
 constexpr int LUA_TNIL = 0;
 constexpr int LUA_TBOOLEAN = 1;
 constexpr int LUA_TNUMBER = 3;
@@ -101,12 +99,6 @@ constexpr uintptr_t GameLoop_mbMetagameRules = 0x01E56033;    // bool (D GameLoo
 // exists. Read only. (D NetSetup.cpp GLOBAL, read by NetMatch::GetSessionId)
 constexpr uintptr_t netCreatedLobbyId = 0x01EE7D50;            // unsigned __int64
 constexpr uintptr_t NetMatch_GetSessionId = 0x005D7890;        // reads it (D)
-// The "join this session" target that a Steam/Galaxy invite fills in. The
-// stock main menu and multiplayer screens join it when the flag is set.
-constexpr uintptr_t NetSetup_mSpecialJoinAddress = 0x01EF254C; // NetSessionId {u64} (D)
-constexpr uintptr_t NetSetup_mSpecialJoinValid = 0x01EAD929;   // bool (D)
-constexpr uintptr_t NetSetup_GetSpecialJoinAddress = 0x005E7360; // reads the address (D)
-constexpr uintptr_t NetSetup_GetSpecialJoinValid = 0x005E7390;   // reads the flag (D)
 // The Galaxy lobby state on a joining machine (read only, for the log):
 // 3 while a lobby join is pending; the lobby entered and the join result.
 constexpr uintptr_t netLobbyState = 0x01E65040;                // int (D NetSetup.cpp GLOBAL)
@@ -127,6 +119,11 @@ constexpr uintptr_t Lua_SetSpawnDelayTeam = 0x0058C690;        // uses both (for
 constexpr uintptr_t netPreGameStartTime = 0x01FA8784;          // float
 constexpr uintptr_t netPreGameTimeMax = 0x007E8E60;            // int, seconds
 constexpr uintptr_t NetGame_HostChangePregame = 0x005C4080;    // uses both (for the check)
+// The menus' background movie (D GameMovie.cpp). The menus reopen it as they
+// finish loading, by the file name the menus' start-up script set; with no
+// name (that script stopped early) the game read a null pointer and closed.
+constexpr uintptr_t GameMovie_Open = 0x00534550;               // cdecl void (), reads sFilename
+constexpr uintptr_t GameMovie_sFilename = 0x01E56284;          // char*
 // The memory pool for the auto-turret bonus (D EntityDefenseGridTurret.cpp).
 // Only the battle host's game sizes it (BonusManager::InitialUpdate is skipped
 // on a joining machine), so a joining machine has room for none.
@@ -142,6 +139,14 @@ constexpr uintptr_t netHeroPlayerID = 0x01E62EF0;       // int[3]
 constexpr uintptr_t netHeroAIID = 0x01E62F00;           // int[3]
 constexpr uintptr_t netHeroFirstUnlocked = 0x01E62F14;  // bool[3]
 constexpr uintptr_t BonusManager_UpdateTeamBonusLeader = 0x0044C8D0;
+// Whether this machine reads and writes the hero part of the battle's network
+// data (D NetGame.cpp). The leader bonus sets it on the host only, mid-game;
+// a player with it off then read the host's hero data as the next thing in
+// the packet, and froze. Checked against AloHeroData::Read, whose first test
+// is this flag, and the leader bonus, which sets it.
+constexpr uintptr_t netHeroesEnabled = 0x01E62EE3;     // bool
+constexpr uintptr_t AloHeroData_Read = 0x005C5A20;
+
 // The online "auto-assign teams" setting (D NetGame.cpp). While it is off, a
 // player can change sides during the battle (the other side's emblem on the
 // class screen, Back to the side select) and the host takes any side a spawn
