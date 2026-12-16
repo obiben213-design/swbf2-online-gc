@@ -406,6 +406,9 @@ static int __cdecl GCT_Clock(lua_State* L)
    return 1;
 }
 
+// The Lua environment the GCT_ functions were last put in (see ensure_registered).
+static lua_State* g_registered_state = nullptr;
+
 void lua_bridge_on_new_state(lua_State* L)
 {
    if (!L) return;
@@ -436,6 +439,7 @@ void lua_bridge_on_new_state(lua_State* L)
    battle_register(L);
    net_trace_register(L);
 
+   g_registered_state = L;
    ++g_env_count;
    g_scripts_pending = true;
    log_line("Lua environment #%u opened: registered GCT_ functions", g_env_count);
@@ -502,9 +506,39 @@ static void run_script_file(lua_State* L, const char* file_name)
 // The galaxy screen loads its saved state while it opens, before the first
 // frame. shell.lua runs then (at that load) instead, so its wrappers are in
 // place for the rest of the opening, like the screen the galaxy opens with.
+// The mod notices a new Lua environment through its hook on the game's Lua
+// start-up. When that hook is off (another mod hooked the same place first,
+// as BF2GameExt does when it loads before this mod), a new environment is
+// found here instead: one without the GCT_ functions gets them now.
+static bool has_gct_functions(lua_State* L)
+{
+   const int top = lua::gettop(L);
+   lua::pushstring(L, "GCT_Ping");
+   lua::gettable(L, addr::LUA_GLOBALSINDEX);
+   const bool found = lua::type(L, -1) == addr::LUA_TFUNCTION;
+   lua::settop(L, top);
+   return found;
+}
+
+static void ensure_registered(lua_State* L)
+{
+   if (L == g_registered_state && has_gct_functions(L)) return;
+   if (has_gct_functions(L)) {
+      g_registered_state = L;
+      return;
+   }
+   static bool noted = false;
+   if (!noted) {
+      noted = true;
+      log_line("Lua: the start-up hook is off; new Lua environments are found each frame instead");
+   }
+   lua_bridge_on_new_state(L);
+}
+
 void lua_bridge_run_shell_early(lua_State* L)
 {
    if (!L) return;
+   ensure_registered(L);
    if (*game_ptr<const unsigned*>(addr::GameState_mCurrentStateHash) != addr::kStateHashShell) return;
    if (g_scripts_pending) {
       g_scripts_pending = false;
@@ -519,6 +553,7 @@ void lua_bridge_run_shell_early(lua_State* L)
 void lua_bridge_on_frame(unsigned state_hash, lua_State* L)
 {
    if (!L) return;
+   ensure_registered(L);
    if (!g_scripts_pending) {
       deliver_net_events(L);
       gc_sync_on_frame(state_hash, L);

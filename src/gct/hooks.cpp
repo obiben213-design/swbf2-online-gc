@@ -405,6 +405,9 @@ static void install_lua(LuaHook& h)
 void hooks_install(uintptr_t exe_base, const char* ini_path)
 {
    g_exe_base = exe_base;
+   // The game's Lua functions, found now: they are at fixed places in the
+   // .exe, and the mod must not depend on its Lua start-up hook to find them.
+   lua::resolve();
    auto dos = (const IMAGE_DOS_HEADER*)exe_base;
    auto nt = (const IMAGE_NT_HEADERS32*)(exe_base + dos->e_lfanew);
    g_image_end = exe_base + nt->OptionalHeader.SizeOfImage;
