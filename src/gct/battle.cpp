@@ -316,6 +316,43 @@ int __cdecl GCT_BattleSetAIHero(lua_State* L)
    return 1;
 }
 
+
+
+// GCT_BattleSetHeroPlayer(team, peer): host only. Gives the team's unlocked,
+// empty hero slot to that player, by their entry in the game's player table.
+// With one player on the team the game picks that player itself; with two or
+// more it picks among equal scores at random each frame until one has
+// spawned, and battles with the leader bonus on such a team froze. The game
+// then makes this player the hero when they spawn. Returns true if set.
+int __cdecl GCT_BattleSetHeroPlayer(lua_State* L)
+{
+   const int team = (int)lua::tonumber(L, 1);
+   const char* id = lua::tostring(L, 2);
+   bool ok = g_hero_ready && g_name_field && g_start_stride && (team == 1 || team == 2) && id;
+   int index = -1;
+   if (ok) {
+      char* end = nullptr;
+      const unsigned long long v = strtoull(id, &end, 10);
+      const std::string name = (end && !*end && v) ? net_game_name((PeerId)v) : std::string();
+      for (int i = 0; i < 64 && !name.empty() && index < 0; i++) {
+         char entry[32];
+         memcpy(entry, reinterpret_cast<const char*>(g_name_field + (uintptr_t)i * g_start_stride), 31);
+         entry[31] = 0;
+         if (name == entry) index = i;
+      }
+   }
+   int* next = game_ptr<int*>(addr::netHeroNextPlayerID);
+   ok = ok && index >= 0 && game_ptr<const bool*>(addr::netHeroUnlocked)[team] &&
+        game_ptr<const int*>(addr::netHeroPlayerID)[team] == -1 && next[team] == -1 &&
+        game_ptr<const int*>(addr::netHeroAIID)[team] == -1;
+   if (ok) {
+      next[team] = index;
+      log_line("Battle: player entry %d is team %d's leader (the hero when they spawn)", index, team);
+   }
+   lua::pushboolean(L, ok ? 1 : 0);
+   return 1;
+}
+
 // GCT_BattleHoldPregame(on): host only. While on, the game's own "start now"
 // (the host pressing jump in the wait before the battle) does nothing.
 int __cdecl GCT_BattleHoldPregame(lua_State* L)
@@ -724,6 +761,7 @@ void battle_register(lua_State* L)
    lua::set_global_function(L, "GCT_BattlePlayerTeamsCheck", GCT_BattlePlayerTeamsCheck);
    lua::set_global_function(L, "GCT_BattleHero", GCT_BattleHero);
    lua::set_global_function(L, "GCT_BattleSetAIHero", GCT_BattleSetAIHero);
+   lua::set_global_function(L, "GCT_BattleSetHeroPlayer", GCT_BattleSetHeroPlayer);
    lua::set_global_function(L, "GCT_BattleRealResult", GCT_BattleRealResult);
    lua::set_global_function(L, "GCT_BattleForceResult", GCT_BattleForceResult);
 }

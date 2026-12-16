@@ -93,6 +93,55 @@ local function turn_state()
    return GCT_KeepGet("turn")
 end
 
+-- Forgets every piece of online state this game keeps between screens, so
+-- that single-player Galactic Conquest and Instant Action are the game as
+-- normal again after an online game (a turn left behind locked the galaxy's
+-- buttons as "not this machine's turn").
+local kOnlineKeys = {
+   "turn", "turn_start", "seats", "teams", "team_picks", "even_side", "battle_live",
+   "battle_soon", "battle_left", "battle_side", "bscreen", "host_left_battle",
+   "need_ready", "net_changes", "delta_seq", "takeover_from",
+}
+function gct_clear_online_state(why)
+   for i = 1, table.getn(kOnlineKeys) do
+      GCT_KeepSet(kOnlineKeys[i], nil)
+   end
+   if GCT_BattleIgnoreResult then
+      GCT_BattleIgnoreResult(false)
+   end
+   -- A connection error left from an online battle (a join that failed or
+   -- was cancelled) stays in the game: Instant Action's mission list checks
+   -- it as it opens and closes itself again, leaving a black screen with a
+   -- back button.
+   if ScriptCB_ClearError then
+      ScriptCB_ClearError()
+   end
+   if ifs_missionselect then
+      ifs_missionselect.bForMP = nil
+   end
+   GCT_Log("online state cleared (" .. tostring(why) .. ")")
+end
+
+-- On loading: a turn kept from an online game this machine is no longer
+-- connected to (the game was left, or the connection dropped) is cleared.
+if GCT_KeepGet("turn") ~= nil and GCT_NetActive and not GCT_NetActive() then
+   gct_clear_online_state("no longer in an online game")
+end
+
+-- Player: says which side this machine plays when it first gets one or it
+-- changes (a player who joins part way through is put on the smaller side).
+function gct_note_my_side(was, t)
+   local me = GCT_NetSelf()
+   local mine = t and t.mode == "versus" and type(t.teams) == "table" and t.teams[me]
+   local before = was and type(was.teams) == "table" and was.teams[me]
+   if not mine or mine == before or not gct_chat_note then
+      return
+   end
+   local names = { rep = "the Republic", cis = "the CIS", all = "the Rebels", imp = "the Empire" }
+   local code = ifs_freeform_main and ifs_freeform_main.teamCode and ifs_freeform_main.teamCode[mine]
+   gct_chat_note("You play " .. (names[code] or ("team " .. mine)) .. ".")
+end
+
 -- True when this machine is in an online campaign.
 function gct_online()
    return GCT_NetIsHost() or turn_state() ~= nil
@@ -635,13 +684,28 @@ local function host_handle_proposal(from, m)
    end
    local fleets_before = ifs_freeform_main.planetFleet
    local cand = gct_shared_state()
+   local ignored = {}
    for i, v in pairs(m.values) do
-      if not proposable[i] then
-         GCT_Log("rejected changes from " .. GCT_NetName(from) .. ": value " .. tostring(i) .. " is not theirs to change")
-         send_galaxy()
-         return
+      -- 19 and 22 (the battle to launch, the fleet battle) come with an
+      -- attack on a fleet: the game sets them as the fleet arrives. They
+      -- are checked below, once the attack is known.
+      if not proposable[i] and i ~= 19 and i ~= 22 then
+         -- Not theirs to change (a player's galaxy can differ in values such
+         -- as 2, the scenario, as it opens): left out, and every value sent
+         -- back to them. Sending the whole galaxy here reloaded the player's
+         -- galaxy, which sent the same value again: the player kept reloading.
+         table.insert(ignored, tostring(i))
+      else
+         cand[i] = v
       end
-      cand[i] = v
+   end
+   if table.getn(ignored) > 0 then
+      GCT_Log("left out changes from " .. GCT_NetName(from) .. " to value(s) " .. table.concat(ignored, ", ") ..
+              " (not theirs to change)")
+      for _, i in ipairs(ignored) do
+         m.values[tonumber(i)] = nil
+      end
+      GCT_GcResendAll()
    end
    if type(m.cleared) == "table" then
       for i, _ in pairs(m.cleared) do
@@ -656,6 +720,11 @@ local function host_handle_proposal(from, m)
    local ok, why, attack, attack_from = gct_check_proposal(t.team, start, cand)
    if not ok then
       GCT_Log("rejected changes from " .. GCT_NetName(from) .. ": " .. why .. "; sending the galaxy again")
+      send_galaxy()
+      return
+   end
+   if (m.values[19] ~= nil or m.values[22] ~= nil) and not attack then
+      GCT_Log("rejected changes from " .. GCT_NetName(from) .. ": started a battle without an attack; sending the galaxy again")
       send_galaxy()
       return
    end
@@ -1056,6 +1125,7 @@ function gct_on_gc_message(from, m)
       local was = turn_state()
       gct_waiting_for_host = nil
       GCT_KeepSet("turn", m)
+      gct_note_my_side(was, m)
       GCT_BattleIgnoreResult(true) -- battle results come in the host's galaxy
       if m.actor == GCT_NetSelf() and not (was and was.actor == GCT_NetSelf()) then
          -- Our turn starts: proposals count from the galaxy as it is now.
@@ -1115,11 +1185,6 @@ local function battle_rules()
 end
 
 local function battle_password()
-   -- TESTING ONLY: a fixed password so a tester can join a battle from the
-   -- normal server browser. Put the random password back before release.
-   if true then
-      return "12345"
-   end
    local letters = "abcdefghijkmnpqrstuvwxyz23456789"
    local out = ""
    for i = 1, 10 do
@@ -1183,6 +1248,7 @@ function gct_battle_close_browser()
       end
    end
    if ScriptCB_CancelSessionList then ScriptCB_CancelSessionList() end
+   if ScriptCB_ClearError then ScriptCB_ClearError() end -- a cancelled join's error
 end
 
 local function battle_fail(why)
@@ -2460,9 +2526,51 @@ end)
 -- presses Done, which ends their turn.
 local kResultSeconds = 5
 
+-- The result screen names each side after the local profile when the game
+-- thinks two controllers play (split screen), so online it showed this
+-- machine's player on both sides. Online it names each side after its
+-- players instead (else the team's own name).
+function gct_result_side_name(team)
+   local t = turn_state()
+   local names = {}
+   if t and type(t.seats) == "table" and type(t.teams) == "table" then
+      for i = 1, table.getn(t.seats) do
+         local id = t.seats[i]
+         if t.teams[id] == team and table.getn(names) < 3 then
+            table.insert(names, gct_log_text((t.names and t.names[id]) or GCT_NetName(id)))
+         end
+      end
+   end
+   if table.getn(names) == 0 then
+      local tn = ifs_freeform_main.teamName and ifs_freeform_main.teamName[team]
+      return nil, tn
+   end
+   return table.concat(names, ", "), nil
+end
+
+function gct_result_names(self)
+   if not turn_state() or not IFText_fnSetUString then
+      return
+   end
+   local mine = ifs_freeform_main.playerTeam
+   local sides = { { self.player_result, mine }, { self.enemy_result, mine and (3 - mine) } }
+   for i = 1, 2 do
+      local box, team = sides[i][1], sides[i][2]
+      if type(box) == "table" and box.name and team then
+         local players, team_name = gct_result_side_name(team)
+         if players then
+            IFText_fnSetUString(box.name, ScriptCB_tounicode(players))
+         elseif team_name and IFText_fnSetString then
+            IFText_fnSetString(box.name, team_name)
+         end
+      end
+   end
+end
+
 wrap(ifs_freeform_result, "Enter", function(original)
    return function(self, a, b)
       local r = original(self, a, b)
+      gct_result_names(self)
       if GCT_NetIsHost() and turn_state() then
          host_screen_opens("result", ifs_freeform_main.playerTeam, {}, "")
       end
@@ -3036,8 +3144,8 @@ if type(Popup_YesNo) == "table" then
          if self.CurButton == "yes" and gct_menu_choice == "quit" and gct_online() then
             gct_menu_choice = nil
             GCT_Log("left the online game (quit Galactic Conquest)")
-            GCT_KeepSet("turn", nil)
             GCT_NetLeave()
+            gct_clear_online_state("quit Galactic Conquest")
          end
          return original(self, a, b)
       end

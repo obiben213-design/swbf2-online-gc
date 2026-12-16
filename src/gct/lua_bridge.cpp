@@ -159,6 +159,13 @@ static int __cdecl GCT_NetLobbyResults(lua_State* L)
    return 1;
 }
 
+// GCT_NetActive(): true while hosting or connected to an online game.
+static int __cdecl GCT_NetActive(lua_State* L)
+{
+   lua::pushboolean(L, net_active());
+   return 1;
+}
+
 // GCT_NetLobbyId(): the lobby hosted or joined, as a string ("" if none).
 static int __cdecl GCT_NetLobbyId(lua_State* L)
 {
@@ -416,6 +423,7 @@ void lua_bridge_on_new_state(lua_State* L)
    lua::set_global_function(L, "GCT_NetFindLobbies", GCT_NetFindLobbies);
    lua::set_global_function(L, "GCT_NetLobbyResults", GCT_NetLobbyResults);
    lua::set_global_function(L, "GCT_NetLobbyId", GCT_NetLobbyId);
+   lua::set_global_function(L, "GCT_NetActive", GCT_NetActive);
    lua::set_global_function(L, "GCT_NetKick", GCT_NetKick);
    lua::set_global_function(L, "GCT_NetMakeCode", GCT_NetMakeCode);
    lua::set_global_function(L, "GCT_NetCodeHash", GCT_NetCodeHash);

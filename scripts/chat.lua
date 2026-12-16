@@ -96,6 +96,11 @@ local function host_post(peer, text)
    add_line(name, text)
 end
 
+-- A line shown on this machine only (a note from the mod).
+function gct_chat_note(text)
+   add_line("Galactic Conquest", ui.safe_text(text, 80))
+end
+
 -- This machine's line.
 function gct_chat_send(text)
    text = clean(text)

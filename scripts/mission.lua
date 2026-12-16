@@ -113,6 +113,54 @@ if type(live) == "table" then
       end
    end
 
+   -- The leader bonus for a team with two or more human players: the host
+   -- picks the hero itself, taking turns down the team's players (the host
+   -- first if it is on the team). The game's own pick draws among the
+   -- players at random every frame until one has spawned; battles with the
+   -- bonus on such a team froze every player as they began.
+   gct_human_leaders = {} -- battle team -> { peers = {...}, next = index }
+   if GCT_NetIsHost() and GCT_BattleSetHeroPlayer and GCT_BattleHero and GetTeamFactionId and
+      type(live.codes) == "table" and type(live.msg) == "table" and type(live.msg.bonus) == "table" then
+      for gc_team = 1, 2 do
+         local bonus = live.msg.bonus[gc_team]
+         local id = side_ids[live.codes[gc_team]]
+         if type(bonus) == "string" and string.find(bonus, "leader$") and id then
+            local peers = {}
+            if live.host_team == gc_team then
+               table.insert(peers, GCT_NetSelf())
+            end
+            for _, peer in ipairs(live.players or {}) do
+               if type(live.teams) == "table" and live.teams[peer] == gc_team then
+                  table.insert(peers, peer)
+               end
+            end
+            local team = (GetTeamFactionId(1) == id and 1) or (GetTeamFactionId(2) == id and 2) or nil
+            if team and table.getn(peers) >= 2 then
+               gct_human_leaders[team] = { peers = peers, next = 1 }
+               GCT_Log("battle: team " .. team .. " has the leader bonus and " .. table.getn(peers) ..
+                       " players; the host picks the hero, in turn")
+            end
+         end
+      end
+   end
+
+   local function tend_human_leaders()
+      for team, state in pairs(gct_human_leaders) do
+         local unlocked, player, next_player, ai = GCT_BattleHero(team)
+         if unlocked and player == -1 and next_player == -1 and ai == -1 then
+            local n = table.getn(state.peers)
+            for k = 0, n - 1 do
+               local i = math.mod(state.next - 1 + k, n) + 1
+               if GCT_BattleSetHeroPlayer(team, state.peers[i]) then
+                  GCT_Log("battle: " .. GCT_NetName(state.peers[i]) .. " is team " .. team .. "'s leader")
+                  state.next = math.mod(i, n) + 1
+                  break
+               end
+            end
+         end
+      end
+   end
+
    local kHeroRespawn = 120 -- the leader bonus's wait after its hero dies
 
    local function waiting_soldier(team)
@@ -345,7 +393,13 @@ if type(live) == "table" then
       end
       -- Shown in the galaxy after the battle (online.lua). A player whose
       -- host left: the galaxy offers the next player the game.
-      if kind == "left" and peer then
+      local was_player = peer == live.host
+      for _, p in ipairs(live.players or {}) do
+         if p == peer then
+            was_player = true
+         end
+      end
+      if kind == "left" and peer and was_player then
          local t = GCT_KeepGet("turn")
          if not GCT_NetIsHost() and t and type(t.seats) == "table" and t.seats[1] == peer then
             GCT_Log("battle: the host left")
@@ -399,6 +453,19 @@ if type(live) == "table" then
    -- goes back to before the battle and it starts again from the attack.
    -- Co-op: the battle goes on and the player can join again.
    function gct_battle_player_left(peer)
+      local in_battle = false
+      for _, p in ipairs(live.players or {}) do
+         if p == peer then
+            in_battle = true
+         end
+      end
+      if not in_battle then
+         -- Joined the game during the battle (they come in after it), so not
+         -- one of its players: their leaving changes nothing here. (A player
+         -- who rejoined mid-battle and left again cancelled the battle.)
+         GCT_Log("battle: " .. GCT_NetName(peer) .. " was not in this battle; it goes on")
+         return
+      end
       if ScriptCB_IsGameOver and ScriptCB_IsGameOver() then
          return -- the battle is over; everyone is leaving
       end
@@ -544,6 +611,7 @@ if type(live) == "table" then
       keep_side()
       if begun then
          tend_ai_leaders()
+         tend_human_leaders()
       end
       if GCT_NetIsHost() and not begun then
          if everyone_in() and not all_in_at then

@@ -69,10 +69,24 @@ local function settings()
    return s
 end
 
-local function next_in(list, value)
-   for i = 1, table.getn(list) do
+-- Joins a game, first forgetting anything kept from an earlier one (a
+-- player who used to host it kept that game's turn, seats and sides, and a
+-- rejoin then mixed them in).
+function gct_join_lobby(lobby)
+   if gct_clear_online_state and not GCT_NetIsHost() then
+      gct_clear_online_state("joining a game")
+   end
+   return GCT_NetJoin(lobby)
+end
+
+local function next_in(list, value, back)
+   local n = table.getn(list)
+   for i = 1, n do
       if list[i] == value then
-         return list[math.mod(i, table.getn(list)) + 1]
+         if back then
+            return list[math.mod(i + n - 2, n) + 1]
+         end
+         return list[math.mod(i, n) + 1]
       end
    end
    return list[1]
@@ -295,6 +309,7 @@ end
 
 local function leave_room()
    GCT_NetLeave()
+   if gct_clear_online_state then gct_clear_online_state("left the waiting room") end
    gct_room = nil
    room_host = nil
    room_started = nil
@@ -397,18 +412,48 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
 
 local opts_from_find -- the settings were opened by Find Match finding nothing
 
+
 local function opts_refresh(this)
    local s = settings()
    set_label(this, "mode", "Mode: " .. (kModeNames[s.mode] or s.mode))
    set_label(this, "privacy", "Who can join: " .. (kPrivacyNames[s.privacy] or s.privacy))
-   set_label(this, "players", "Players: up to " .. s.players)
+   set_label(this, "players", "Players: <  " .. s.players .. "  >   (up to 16)")
    set_label(this, "afk", "Idle time before passing the turn: " .. math.floor(s.afk / 60) .. " min")
    set_label(this, "open", "Open the game")
    set_title(this, opts_from_find and "No open game found: host one" or "Host online Galactic Conquest")
    relayout(this, opts_layout)
 end
 
+-- Host settings: one setting a step back (-1) or on (1). Players stops at 2
+-- and 16; the others go round.
+function gct_opts_step(this, dir)
+   local s = settings()
+   if this.CurButton == "players" then
+      s.players = math.max(2, math.min(16, (s.players or 4) + dir))
+   elseif this.CurButton == "mode" then
+      s.mode = next_in(kModes, s.mode, dir < 0)
+   elseif this.CurButton == "privacy" then
+      s.privacy = next_in(kPrivacy, s.privacy, dir < 0)
+   elseif this.CurButton == "afk" then
+      s.afk = next_in(kAfk, s.afk, dir < 0)
+   else
+      return
+   end
+   if ScriptCB_SndPlaySound then
+      ScriptCB_SndPlaySound("shell_menu_enter")
+   end
+   opts_refresh(this)
+end
+
 gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
+   -- Left and right change the highlighted setting, like the game's own
+   -- option sliders (Accept still steps it forward).
+   Input_GeneralLeft = function(this)
+      gct_opts_step(this, -1)
+   end,
+   Input_GeneralRight = function(this)
+      gct_opts_step(this, 1)
+   end,
    Enter = function(this, bFwd)
       enter_screen(this, bFwd, opts_layout)
       opts_refresh(this)
@@ -423,7 +468,7 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
       elseif this.CurButton == "privacy" then
          s.privacy = next_in(kPrivacy, s.privacy)
       elseif this.CurButton == "players" then
-         s.players = (s.players >= 8) and 2 or (s.players + 1)
+         s.players = (s.players >= 16) and 2 or (s.players + 1)
       elseif this.CurButton == "afk" then
          s.afk = next_in(kAfk, s.afk)
       elseif this.CurButton == "open" then
@@ -496,7 +541,7 @@ gct_mp_friends = make_screen("gct_mp_friends", friends_layout, 0, {
          room_closed = nil
          connect_wait = 0
          room_note = "Connecting to " .. safe_text(f.name, 20) .. "..."
-         if GCT_NetJoin(f.lobby) then
+         if gct_join_lobby(f.lobby) then
             log("joining " .. safe_text(f.name, 20))
             open_room()
          else
@@ -533,7 +578,7 @@ local function join_found(lobby, label, code)
    join_code_sent = nil
    join_code_pending = code
    room_note = "Connecting to " .. safe_text(label, 24) .. "..."
-   if GCT_NetJoin(lobby) then
+   if gct_join_lobby(lobby) then
       log("joining " .. safe_text(label, 24))
       open_room()
       return true
@@ -1262,7 +1307,7 @@ local function host_find_match()
             room_host = nil
             room_closed = nil
             room_note = "Connecting to " .. safe_text(g.name, 24) .. "..."
-            GCT_NetJoin(g.lobby)
+            gct_join_lobby(g.lobby)
             return
          end
       end
@@ -1410,6 +1455,7 @@ local host_gone -- player: the host left; nothing to wait for
 -- cleared, then the menus).
 local function back_to_menu()
    GCT_NetLeave()
+   if gct_clear_online_state then gct_clear_online_state("back to the menu") end
    if ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_freeform_main") then
       log("the host left: back to the menu")
       ScriptCB_ClearCampaignState()
@@ -1476,7 +1522,7 @@ local function join_quiet(lobby, label, code)
    join_code_pending = code
    host_gone = nil
    log("joining " .. safe_text(label, 24) .. "'s game")
-   return GCT_NetJoin(lobby)
+   return gct_join_lobby(lobby)
 end
 
 -- The hub's Rejoin: the game that took over from the last one if there is
@@ -1502,7 +1548,7 @@ local function take_over(t, from, code)
    local seats = (t and type(t.seats) == "table") and t.seats or {}
    local s = { mode = (t and t.mode == "versus") and "versus" or "coop",
                privacy = code and "code" or "public", unlisted = true,
-               players = math.min(8, math.max(4, table.getn(seats))), afk = 180 }
+               players = math.min(16, math.max(4, table.getn(seats))), afk = 180 }
    GCT_KeepSet("host_settings", s)
    GCT_KeepSet("join_code", code)
    GCT_KeepSet("takeover_from", from)
