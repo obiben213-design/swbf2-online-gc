@@ -119,6 +119,58 @@ static bool rva_to_offset(const std::vector<unsigned char>& file, const PeView& 
    return false;
 }
 
+// Michael's "SWBF2 Unlocked Framerate" (ModDB) ships the Steam exe with the
+// frame cap changed. Its only edits, checked against the 144 fps file:
+//  - GameState::UpdateTime: "push 80" (the built-in cap) becomes a jump into
+//    the filler bytes just before the function, which push the new cap and
+//    jump back. Each version differs only in that number.
+//  - CNetFindGame::RemoveGameByAddress: one jump flipped, so the server list
+//    no longer drops entries (the stock loop there never moves past the first
+//    game, and froze the game when the one to drop was not first).
+// The mod uses none of these bytes. An exe whose code is the Steam code once
+// these bytes are put back is the Steam build with a frame cap patch, whatever
+// the cap.
+struct PatchSpot {
+   uint32_t va;               // Unrelocated address.
+   unsigned char original[12];
+   size_t len;
+};
+static const PatchSpot kFrameCapSpots[] = {
+   {0x0053AB14, {0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}, 12}, // filler
+   {0x0053AB7B, {0x6A, 0x50}, 2},                                                                // push 80
+   {0x005DED97, {0x74}, 1},                                                                      // je
+};
+
+// True if the file is the Steam code with only kFrameCapSpots changed; sets
+// `cap` to the frame cap it pushes (0 if it cannot be read).
+static bool is_steam_with_frame_cap_patch(const std::vector<unsigned char>& file, size_t text_offset,
+                                          size_t text_size, unsigned& cap)
+{
+   cap = 0;
+   PeView pe;
+   if (!parse_pe(file, pe)) return false;
+   const uint32_t image_base = pe.nt->OptionalHeader.ImageBase;
+   std::vector<unsigned char> text(file.begin() + text_offset, file.begin() + text_offset + text_size);
+   bool changed = false;
+   for (const PatchSpot& spot : kFrameCapSpots) {
+      size_t offset = 0;
+      if (spot.va < image_base || !rva_to_offset(file, pe, spot.va - image_base, spot.len, offset)) return false;
+      if (offset < text_offset || offset + spot.len > text_offset + text_size) return false;
+      unsigned char* at = text.data() + (offset - text_offset);
+      if (memcmp(at, spot.original, spot.len) != 0) changed = true;
+      if (spot.va == 0x0053AB14 && at[0] == 0x68) { // push imm32: the new cap
+         cap = (unsigned)at[1] | ((unsigned)at[2] << 8) | ((unsigned)at[3] << 16) | ((unsigned)at[4] << 24);
+      }
+      memcpy(at, spot.original, spot.len);
+   }
+   if (!changed) return false;
+   const std::string restored = sha256_hex(text.data(), text.size());
+   for (const char* known : kKnownTextSha256) {
+      if (known && restored == known) return true;
+   }
+   return false;
+}
+
 // The file bytes from the last identify_exe call, kept for exe_code_matches_disk.
 static std::vector<unsigned char> g_file;
 
@@ -146,6 +198,16 @@ ExeIdentity identify_exe(const char* exe_path)
             id.build_name = "Steam (code matches, header modified)";
             break;
          }
+      }
+      unsigned cap = 0;
+      if (!id.recognized && is_steam_with_frame_cap_patch(file, text_offset, text_size, cap)) {
+         id.recognized = true;
+         static char name[96];
+         if (cap)
+            sprintf_s(name, "Steam with a frame cap patch (SWBF2 Unlocked Framerate, %u fps)", cap);
+         else
+            sprintf_s(name, "Steam with a frame cap patch (SWBF2 Unlocked Framerate)");
+         id.build_name = name;
       }
    }
    if (id.recognized) g_file = std::move(file);
