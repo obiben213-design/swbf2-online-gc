@@ -1,5 +1,6 @@
 #include "battle.hpp"
 
+#include <windows.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -626,6 +627,25 @@ static bool find_start_team_field()
 
 // Every frame of a co-op GC battle: every player's start team is the team.
 // Versus: every entry whose name is a player's gets that player's side.
+// Writes of a start team the game had changed back, counted for the log: the
+// game setting them again each frame would mean the two fight each frame.
+static int g_start_writes = 0;
+static DWORD g_start_writes_since = 0;
+
+static void count_start_write()
+{
+   g_start_writes++;
+   const DWORD now = GetTickCount();
+   if (!g_start_writes_since) g_start_writes_since = now;
+   if (now - g_start_writes_since >= 5000) {
+      if (g_start_writes > 4)
+         log_line("Battle: start teams written %d times in the last 5 s (the game keeps changing them back)",
+                  g_start_writes);
+      g_start_writes = 0;
+      g_start_writes_since = now;
+   }
+}
+
 static void apply_named_teams()
 {
    for (int i = 0; i < 64; i++) {
@@ -639,7 +659,10 @@ static void apply_named_teams()
          if (strcmp(p.name, name) != 0) continue;
          volatile uint8_t* f = reinterpret_cast<volatile uint8_t*>(g_start_field + (uintptr_t)i * g_start_stride);
          const uint8_t team1 = p.team == 1 ? 1 : 0;
-         if (*f != team1) *f = team1;
+         if (*f != team1) {
+            *f = team1;
+            count_start_write();
+         }
          if (!p.seen) {
             p.seen = true;
             log_line("Battle: %s is in player entry %d; their side is team %d", p.name, i, p.team);
@@ -649,8 +672,17 @@ static void apply_named_teams()
    }
 }
 
+static bool g_start_teams_on = true; // [Debug] StartTeams=0 in gct.ini (a test)
+
+void battle_start_teams_config(const char* ini_path)
+{
+   g_start_teams_on = GetPrivateProfileIntA("Debug", "StartTeams", 1, ini_path) != 0;
+   if (!g_start_teams_on) log_line("Debug: StartTeams=0 in gct.ini; battle start teams are left to the game");
+}
+
 void battle_apply_start_team()
 {
+   if (!g_start_teams_on) return;
    if (!g_want_all && g_named_count && g_start_field && g_name_field) {
       apply_named_teams();
       return;
@@ -659,8 +691,75 @@ void battle_apply_start_team()
    const uint8_t team1 = g_want_team == 1 ? 1 : 0;
    for (int i = 0; i < 64; i++) {
       volatile uint8_t* f = reinterpret_cast<volatile uint8_t*>(g_start_field + (uintptr_t)i * g_start_stride);
-      if (*f != team1) *f = team1;
+      if (*f != team1) {
+         *f = team1;
+         count_start_write();
+      }
    }
+}
+
+// ---- Where a player is (proximity voice) ----
+// Character::FindPlayer (0x00429470) reads the character array and its size
+// from these; it is checked to do so before they are used.
+constexpr uintptr_t kCharacter_FindPlayer = 0x00429470;
+constexpr uintptr_t kCharacters = 0x01E30334;     // Character* (0x1B0 bytes each)
+constexpr uintptr_t kCharacterLimit = 0x01E30330; // int
+constexpr size_t kCharacterSize = 0x1B0, kCharacterPlayerId = 0x130, kCharacterTeam = 0x134, kCharacterUnit = 0x148;
+constexpr size_t kSoldierControllable = 0x240, kSoldierPosition = 0x120;
+static int g_spot_ready = -1;
+
+static bool spot_check()
+{
+   if (g_spot_ready < 0) {
+      const uint8_t* f = game_ptr<const uint8_t*>(kCharacter_FindPlayer);
+      uint32_t a = 0, b = 0;
+      memcpy(&a, f + 2, 4);
+      memcpy(&b, f + 0x10, 4);
+      g_spot_ready = f[0] == 0x8B && f[1] == 0x15 && f[0xE] == 0x3B && f[0xF] == 0x0D &&
+                     a == (uint32_t)(uintptr_t)game_ptr<const uint8_t*>(kCharacters) &&
+                     b == (uint32_t)(uintptr_t)game_ptr<const uint8_t*>(kCharacterLimit) && g_name_field && g_start_stride;
+      log_line("Voice: player positions %s", g_spot_ready ? "found (proximity on in battles)"
+                                                          : "not found; everyone is heard at full volume");
+   }
+   return g_spot_ready == 1;
+}
+
+// Reads a soldier's position; a soldier going away while read is caught.
+static bool read_position(const uint8_t* unit, float pos[3])
+{
+   __try {
+      const float* p = reinterpret_cast<const float*>(unit - kSoldierControllable + kSoldierPosition);
+      pos[0] = p[0];
+      pos[1] = p[1];
+      pos[2] = p[2];
+      return pos[0] == pos[0] && pos[1] == pos[1] && pos[2] == pos[2]; // not NaN
+   } __except (1) {
+      return false;
+   }
+}
+
+bool battle_player_spot(const char* name, float pos[3], int* team)
+{
+   if (!name || !name[0] || !spot_check()) return false;
+   int index = -1;
+   for (int i = 0; i < 64 && index < 0; i++) {
+      char entry[32];
+      memcpy(entry, reinterpret_cast<const char*>(g_name_field + (uintptr_t)i * g_start_stride), 31);
+      entry[31] = 0;
+      if (strcmp(entry, name) == 0) index = i;
+   }
+   if (index < 0) return false;
+   const uint8_t* characters = *game_ptr<const uint8_t* const*>(kCharacters);
+   const int limit = *game_ptr<const int*>(kCharacterLimit);
+   if (!characters || index >= limit) return false;
+   const uint8_t* c = characters + (size_t)index * kCharacterSize;
+   int id = -1;
+   memcpy(&id, c + kCharacterPlayerId, 4);
+   if (id != index) return false;
+   if (team) memcpy(team, c + kCharacterTeam, 4);
+   const uint8_t* unit = nullptr;
+   memcpy(&unit, c + kCharacterUnit, sizeof(unit));
+   return unit && read_position(unit, pos); // no unit: dead or not spawned yet
 }
 
 bool battle_side_select_found()

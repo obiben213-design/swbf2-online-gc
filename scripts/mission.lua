@@ -82,6 +82,33 @@ if type(live) == "table" then
    end
    set_respawn()
 
+   -- This player's own mouse settings, as they were in the menus (shell.lua,
+   -- gct_note_mouse_prefs): the battle the mod starts can come up with the
+   -- defaults. Again a few seconds in, in case loading set them later.
+   local mouse_checks = 0
+   local function keep_mouse_prefs()
+      mouse_checks = mouse_checks + 1
+      local want = GCT_KeepGet("mouse_prefs")
+      if type(want) ~= "table" or not (ScriptCB_GetMouseSensitivity and ScriptCB_SetMouseSensitivity) then
+         return
+      end
+      local sens = ScriptCB_GetMouseSensitivity()
+      local assist = ScriptCB_GetMouseTurnAssist and ScriptCB_GetMouseTurnAssist() or nil
+      if mouse_checks == 1 or sens ~= want.sens or assist ~= want.assist then
+         GCT_Log("battle: mouse sensitivity " .. tostring(sens) .. " here (" .. tostring(want.sens) ..
+                 " in the menus), turn assist " .. tostring(assist) .. " here (" .. tostring(want.assist) .. " in the menus)")
+      end
+      if type(want.sens) == "number" and sens ~= want.sens then
+         pcall(ScriptCB_SetMouseSensitivity, want.sens)
+         GCT_Log("battle: mouse sensitivity put back to " .. want.sens)
+      end
+      if type(want.assist) == "number" and assist ~= want.assist and ScriptCB_SetMouseTurnAssist then
+         pcall(ScriptCB_SetMouseTurnAssist, want.assist)
+         GCT_Log("battle: turn assist put back to " .. want.assist)
+      end
+   end
+   keep_mouse_prefs()
+
    -- Which team this machine's faction is on this map (logged, so a wrong
    -- side shows in the log).
    local side_ids = { all = 1, imp = 2, rep = 3, cis = 4 }
@@ -245,10 +272,23 @@ if type(live) == "table" then
    -- The unofficial v1.3 patch shows "fakeTeam1"/"fakeTeam2" instead on maps
    -- with custom era sides (its Update turns a click on one into team1/team2),
    -- so the other side's fake button is hidden too.
+   -- The buttons to hide, found once (walking the screen each tick and
+   -- hiding them again each time made the side select stutter, with the
+   -- mouse cursor jumping).
+   local side_targets
    local function hide_side_buttons(screen)
+      if side_targets then
+         for _, v in ipairs(side_targets) do
+            if not (IFObj_fnGetVis and not IFObj_fnGetVis(v)) then
+               IFObj_fnSetVis(v, nil) -- shown again (the screen opened again)
+            end
+         end
+         return
+      end
       local other = "team" .. (3 - my_team)
       local other_fake = "fakeTeam" .. (3 - my_team)
       local found, hidden = {}, {}
+      local targets = {}
       local function visit(t, depth, seen)
          if depth > 3 or seen[t] then
             return
@@ -264,6 +304,7 @@ if type(live) == "table" then
                if (tag == "auto" or tag == other or tag == other_fake) and IFObj_fnSetVis then
                   IFObj_fnSetVis(v, nil)
                   hidden[tag] = true
+                  table.insert(targets, v)
                else
                   visit(v, depth + 1, seen)
                end
@@ -271,6 +312,9 @@ if type(live) == "table" then
          end
       end
       visit(screen, 1, {})
+      if table.getn(targets) > 0 then
+         side_targets = targets
+      end
       if not buttons_noted then
          buttons_noted = true
          local f, h = {}, {}
@@ -318,7 +362,11 @@ if type(live) == "table" then
       hide_side_buttons(screen)
       local want = "team" .. my_team
       local cur = screen.CurButton
-      if cur ~= want and cur ~= "spec" then
+      -- Only off a hidden button (Auto or the other side, from the keyboard
+      -- or a click just before they were hidden). Setting it every tick while
+      -- the mouse was over nothing fought the mouse. The side the game reads
+      -- is made this machine's anyway (hooks.cpp, GetTeamSelection).
+      if cur == "auto" or cur == "team" .. (3 - my_team) or cur == "fakeTeam" .. (3 - my_team) then
          screen.CurButton = want
          if not side_noted then
             side_noted = true
@@ -643,6 +691,9 @@ if type(live) == "table" then
       -- Some missions set the respawn time again after loading.
       if respawn_tries < 3 and now() - started > 5 * respawn_tries then
          set_respawn()
+      end
+      if mouse_checks < 3 and now() - started > 5 * mouse_checks then
+         keep_mouse_prefs()
       end
       -- A line now and then, so a log that stops shows when.
       if now() - (last_note or 0) >= 60 then

@@ -31,6 +31,10 @@ constexpr uintptr_t LuaHelper_InitState = 0x005A0CE0;
 // GameState::Update(): called once per frame by the main loop in WinMain, in
 // menus and in battle, always on the game's main thread. (D GameState.cpp, pcMain.cpp)
 constexpr uintptr_t GameState_Update = 0x0053AE90;
+// The game loop's one call to GameState::Update (E8 rel32). The mod's frame
+// hook goes here, so the function itself stays as it is for other mods that
+// hook its first bytes (Fusion Cutter does).
+constexpr uintptr_t GameLoop_CallUpdate = 0x00617A97;
 
 // ---- ScriptCB tables ---------------------------------------------------------
 // Arrays of {const char* name, lua_CFunction fn} that the game registers as Lua
@@ -122,6 +126,10 @@ constexpr uintptr_t NetGame_HostChangePregame = 0x005C4080;    // uses both (for
 // The menus' background movie (D GameMovie.cpp). The menus reopen it as they
 // finish loading, by the file name the menus' start-up script set; with no
 // name (that script stopped early) the game read a null pointer and closed.
+// CNetFindGame::RemoveGameByAddress's loop (D NetSetup.cpp). The stock loop
+// never moves past the first game in the server list, so removing any other
+// game froze the game. Fix by Alpha5k (FC-Plugins, MIT), applied as bytes.
+constexpr uintptr_t NetFindGame_RemoveLoop = 0x005DED8A;       // 42 bytes, no relocations
 constexpr uintptr_t GameMovie_Open = 0x00534550;               // cdecl void (), reads sFilename
 constexpr uintptr_t GameMovie_sFilename = 0x01E56284;          // char*
 // The memory pool for the auto-turret bonus (D EntityDefenseGridTurret.cpp).

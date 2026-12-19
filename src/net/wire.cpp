@@ -17,6 +17,7 @@ const char* type_name(uint8_t type)
    case Type::Bye: return "Bye";
    case Type::Snapshot: return "Snapshot";
    case Type::Control: return "Control";
+   case Type::Voice: return "Voice";
    }
    return "unknown";
 }
@@ -204,6 +205,14 @@ std::vector<uint8_t> make_control(uint32_t seq, uint32_t session, const std::vec
    return w.finish();
 }
 
+std::vector<uint8_t> make_voice(uint32_t seq, uint32_t session, uint64_t speaker, const uint8_t* data, size_t size)
+{
+   Writer w(Type::Voice, seq, session);
+   w.u64(speaker);
+   w.str(std::string((const char*)data, size), kMaxVoice);
+   return w.finish();
+}
+
 std::vector<uint8_t> make_snapshot(uint32_t seq, uint32_t session, uint32_t id, uint32_t total, uint32_t offset,
                                    uint64_t checksum, const uint8_t* chunk, size_t chunk_size)
 {
@@ -274,6 +283,11 @@ Error decode(const uint8_t* data, size_t size, Message& out)
    case Type::Control:
       out.control = r.str(kMaxControl);
       if (r.ok() && out.control.empty()) return Error::BadPayload;
+      break;
+   case Type::Voice:
+      out.voice_speaker = r.u64();
+      out.voice = r.str(kMaxVoice);
+      if (r.ok() && out.voice.empty()) return Error::BadPayload;
       break;
    case Type::Snapshot:
       out.snap_id = r.u32();

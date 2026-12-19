@@ -11,6 +11,7 @@ struct lua_State;
 // Checks that the session globals are where this .exe's code reads them.
 // Call once after g_exe_base is set. Returns false (and logs) if not.
 bool battle_init();
+void battle_start_teams_config(const char* ini_path);
 void battle_register(lua_State* L);
 
 // True while a player's game should read "no battle result" (-1): set by Lua
@@ -29,6 +30,10 @@ int battle_forced_result();
 // True if the side select's accept calls SpawnDisplay::GetTeamSelection
 // where the mod expects (checked before hooking it).
 bool battle_side_select_found();
+// In a battle: where the player with this in-game name is, and their team.
+// False if they have no soldier right now (dead, not spawned) or positions
+// cannot be read.
+bool battle_player_spot(const char* name, float pos[3], int* team);
 
 // This machine's faction's team in the current battle (1 or 2), or 0 if not
 // known. The side select's choice is turned into it (see hooks.cpp).

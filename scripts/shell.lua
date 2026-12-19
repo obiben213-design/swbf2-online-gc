@@ -117,7 +117,7 @@ end
 local kOnlineKeys = {
    "turn", "turn_start", "seats", "teams", "team_picks", "even_side", "battle_live",
    "battle_soon", "battle_left", "battle_side", "bscreen", "host_left_battle",
-   "need_ready", "net_changes", "delta_seq", "takeover_from", "host_cards", "cards_host",
+   "need_ready", "net_changes", "delta_seq", "takeover_from", "host_cards", "cards_host", "gc_victory", "turn_clock", "mouse_prefs",
 }
 function gct_clear_online_state(why)
    for i = 1, table.getn(kOnlineKeys) do
@@ -136,6 +136,8 @@ function gct_clear_online_state(why)
    if ifs_missionselect then
       ifs_missionselect.bForMP = nil
    end
+   gct_clock = nil
+   gct_pick_clock = nil
    GCT_Log("online state cleared (" .. tostring(why) .. ")")
 end
 
@@ -359,6 +361,10 @@ local function broadcast_turn(t)
    GCT_GcSend("all", t)
    gct_active_since = now()
    gct_afk_warned = nil
+   -- A player who just joined gets the turn clock too.
+   if gct_turn_clock and gct_clock and gct_clock.key == tostring(t.turn) .. ":" .. tostring(t.team) then
+      gct_turn_clock.send()
+   end
    GCT_Log("turn " .. tostring(t.turn) .. ": team " .. tostring(t.team) .. ", " ..
            (t.actor == "" and "AI" or GCT_NetName(t.actor)) .. " (" .. tostring(t.mode) .. ")")
 end
@@ -387,6 +393,9 @@ local function send_galaxy()
       ifs_freeform_main:SaveState()
       -- A battle screen up: players reload the galaxy, then show it again.
       if gct_pick and gct_last_bscreen then
+         if gct_last_bscreen.left and gct_pick_clock then
+            gct_last_bscreen.left = math.max(1, math.ceil(gct_pick_clock.left - (now() - gct_pick_clock.at)))
+         end
          GCT_GcSend("all", gct_last_bscreen)
       end
    end
@@ -485,6 +494,155 @@ local function host_check_afk()
       end
    end
 end
+
+-- ---- Turn and card time limits ------------------------------------------------
+-- From Alpha5k's MPGC (MIT): the host may give each turn a time limit
+-- (1 to 10 minutes, set on the host settings screen; off by default), and
+-- each bonus card pick has 60 seconds. The host keeps the clocks and ends
+-- the turn, or plays no card, when time is up; every machine shows the time
+-- left next to whose turn it is. The turn clock stops on the battle screens
+-- and in battles, and goes on where it was after them.
+--   gct_clock       the turn's clock, as { key, deadline } running or
+--                   { key, left } stopped (host: kept for the session;
+--                   player: as last sent, with `at`, this machine's time)
+--   gct_pick_clock  a card pick's clock, { left, at }
+local clock = { kCardSeconds = 60, kMaxSeconds = 600 }
+gct_clock = GCT_KeepGet("turn_clock")
+gct_pick_clock = nil
+
+-- The host's turn limit in seconds, or nil (off).
+function clock.limit()
+   local m = tonumber(host_setting("timer") or "")
+   if m and m >= 1 and m <= 10 then
+      return math.floor(m) * 60
+   end
+   return nil
+end
+
+-- Seconds left on the turn clock (player: counted from when it was sent).
+function clock.left(c)
+   if type(c) ~= "table" then
+      return nil
+   end
+   if c.left then
+      if c.at and not c.paused then
+         return math.max(0, c.left - (now() - c.at))
+      end
+      return math.max(0, c.left)
+   end
+   return math.max(0, (c.deadline or 0) - now())
+end
+
+function clock.set(c)
+   gct_clock = c
+   GCT_KeepSet("turn_clock", c)
+end
+
+-- Host: tells everyone the turn clock (when it starts, stops or goes on).
+function clock.send()
+   local c = gct_clock
+   if GCT_NetIsHost() and turn_state() then
+      GCT_GcSend("all", { kind = "clock", left = c and math.floor(clock.left(c) + 0.5) or nil,
+                          paused = (c and c.left ~= nil) and true or nil })
+   end
+end
+
+-- Host, every frame on the galaxy: starts, stops and checks the turn clock.
+function clock.host_frame(t)
+   local limit = clock.limit()
+   if not limit or not t or t.actor == "" then
+      if gct_clock then
+         clock.set(nil)
+         clock.send()
+      end
+      return
+   end
+   local key = tostring(t.turn) .. ":" .. tostring(t.team)
+   local c = gct_clock
+   if not c or c.key ~= key then
+      clock.set({ key = key, deadline = now() + limit })
+      clock.send()
+      GCT_Log("turn timer: " .. (limit / 60) .. " min for team " .. tostring(t.team))
+      return
+   end
+   local hold = gct_pick ~= nil or gct_battle_starting()
+   if hold and not c.left then
+      clock.set({ key = key, left = clock.left(c) })
+      clock.send()
+      return
+   elseif not hold and c.left then
+      clock.set({ key = key, deadline = now() + c.left })
+      clock.send()
+      return
+   end
+   if hold or c.up or now() < c.deadline then
+      return
+   end
+   c.up = true
+   clock.set(c)
+   local who = (t.actor == GCT_NetSelf()) and "the host" or GCT_NetName(t.actor)
+   GCT_Log("turn timer: time is up for " .. who .. "; the turn ends")
+   if gct_chat_note then
+      gct_chat_note("Time is up: the turn ends.")
+   end
+   GCT_GcSend("all", { kind = "clock", left = 0, up = true })
+   ifs_freeform_main:NextTurn()
+end
+
+-- Player: the host's turn clock.
+function clock.player_message(m)
+   if m.left ~= nil and (type(m.left) ~= "number" or m.left < 0 or m.left > clock.kMaxSeconds) then
+      return
+   end
+   if m.left == nil then
+      gct_clock = nil
+   else
+      gct_clock = { left = m.left, at = now(), paused = m.paused and true or nil }
+   end
+   if m.up and gct_chat_note then
+      gct_chat_note("Time is up: the turn ends.")
+   end
+   gct_timer_text_at = nil -- shown again at once
+end
+
+-- A card pick's time limit (host: as it opens; player: from the host).
+function clock.pick_from(m)
+   if type(m) == "table" and m.screen == "card" and type(m.left) == "number" and m.left > 0
+      and m.left <= clock.kCardSeconds then
+      gct_pick_clock = { left = m.left, at = now() }
+   else
+      gct_pick_clock = nil
+   end
+   gct_timer_text_at = nil
+end
+
+-- "1:42", or nil when no clock is running.
+function clock.text()
+   local p = gct_pick_clock
+   if p then
+      local s = math.ceil(math.max(0, p.left - (now() - p.at)))
+      return "card " .. math.floor(s / 60) .. ":" .. string.format("%02d", math.mod(s, 60))
+   end
+   local left = clock.left(gct_clock)
+   if not left then
+      return nil
+   end
+   local s = math.ceil(left)
+   return math.floor(s / 60) .. ":" .. string.format("%02d", math.mod(s, 60))
+end
+
+-- Every frame: redraws the turn text when the shown second changes.
+function clock.refresh()
+   local text = clock.text()
+   if text == gct_timer_text_at then
+      return
+   end
+   gct_timer_text_at = text
+   if gct_player_elem and gct_turn_label then
+      gct_turn_label(gct_player_elem) -- only the text, not the whole player panel
+   end
+end
+gct_turn_clock = clock
 
 -- ---- Checking a player's proposal (host) ------------------------------------
 -- The values a leader may change on their turn. Everything else (planet
@@ -1270,11 +1428,16 @@ function gct_on_gc_message(from, m)
    if m.kind == "battle" or m.kind == "battle_soon" or m.kind == "battle_off" or m.kind == "battle_prep" then
       gct_battle_message(from, m)
    elseif m.kind == "bscreen" then
+      clock.pick_from(m)
       gct_player_battle_screen(m)
    elseif m.kind == "bpick" then
+      clock.pick_from(nil)
       gct_player_battle_pick(m)
    elseif m.kind == "bscreen_end" then
+      clock.pick_from(nil)
       gct_mirror_end()
+   elseif m.kind == "clock" then
+      clock.player_message(m)
    elseif m.kind == "view" then
       gct_apply_view(m.planet)
    elseif m.kind == "delta" then
@@ -1366,9 +1529,14 @@ local function battle_session_name(pass)
    return "Galactic Conquest " .. string.upper(string.sub(pass or "", 7, 10))
 end
 
+-- [Net] SoloOnline=1 in gct.ini (for testing): a host on its own still
+-- fights its battles as an online game, as it would with players in.
 local function players_connected()
    local t = turn_state()
-   return t and t.seats and table.getn(t.seats) > 1
+   if t and t.seats and table.getn(t.seats) > 1 then
+      return true
+   end
+   return t and GCT_Config("SoloOnline") == "1" or false
 end
 
 -- Leaves the multiplayer setup and goes back to the galaxy as it was.
@@ -1488,7 +1656,10 @@ local function battle_set_side()
    local t = turn_state()
    local team = t and t.teams and t.teams[GCT_NetSelf()]
    local code = team and ifs_freeform_main.teamCode and ifs_freeform_main.teamCode[team]
-   if type(code) == "string" then
+   if type(code) == "string" and GCT_Config("MetagameSide") == "0" then
+      GCT_KeepSet("battle_side", code)
+      battle_log("MetagameSide=0: the faction is not set for the game (a test); team " .. team .. " (" .. code .. ")")
+   elseif type(code) == "string" then
       ScriptCB_MetagameSetSide(0, code)
       GCT_KeepSet("battle_side", code)
       battle_log("this machine fights for team " .. team .. " (" .. code .. ")")
@@ -1599,6 +1770,21 @@ function gct_ticket_mult_restore()
    GCT_KeepSet("ticket_mult_was", nil)
 end
 
+-- The galaxy hands its screens to one controller (ScriptCB_SetHotController,
+-- in ifs_freeform_main's SetActiveTeam) and only gives that back when the
+-- galaxy is left for the menus. An online battle starts from the galaxy, so
+-- the battle began with the controller still held, as no battle from the
+-- multiplayer menu does; the host's aim felt slow and dull there. Given back
+-- before the battle, as leaving the galaxy does. The galaxy takes it again
+-- when it opens after the battle. [Net] HotController=keep in gct.ini skips
+-- this (a test).
+local function battle_release_controller()
+   if ScriptCB_SetHotController and GCT_Config("HotController") ~= "keep" then
+      ScriptCB_SetHotController(nil)
+      battle_log("galaxy controller hold released for the battle")
+   end
+end
+
 -- Host: creates the battle's game and opens its session (the calls the
 -- multiplayer menu makes).
 local function host_create_game(map, pass)
@@ -1607,28 +1793,53 @@ local function host_create_game(map, pass)
    ScriptCB_SetGameName(battle_session_name(pass))
    local prefs = ScriptCB_GetNetGameDefaults()
    if type(prefs) == "table" then
+      -- The player counts (iNumPlayers, iMaxPlayers) stay the game's own. An
+      -- older MPGC hid its games by listing 0 players, and the server list
+      -- froze every game that read such an entry.
       prefs.PasswordStr = pass
       -- Public (listed in the server browser, behind the password). A private
       -- session never connected a player over the internet, while the same
       -- player joined a public match from the same host at once: the game's
       -- online service seems to link players only to listed sessions.
       prefs.bIsPrivate = 0
+      -- [Net] BattlePrefs=0 in gct.ini (a test): the game's own settings
+      -- otherwise, as a match hosted from the multiplayer menu.
+      local stock = GCT_Config("BattlePrefs") == "0"
       -- Teams are not balanced by the server: with that on, the first
       -- player in gets team 1, whatever the map calls team 1. Off, each
       -- machine's "Auto" side choice uses its own faction.
-      prefs.bAutoAssignTeams = 0
-      if not prefs.iNumBots or prefs.iNumBots < 16 then
+      if not stock then prefs.bAutoAssignTeams = 0 end
+      if stock then
+         battle_log("BattlePrefs=0: bots, warmup and team balance left as the game has them (a test)")
+      elseif not prefs.iNumBots or prefs.iNumBots < 16 then
          prefs.iNumBots = 16 -- AI fills both armies
+      end
+      local bots = tonumber(GCT_Config("BattleBots") or "")
+      if bots and bots >= 0 and bots <= 32 and not stock then
+         prefs.iNumBots = math.floor(bots) -- [Net] BattleBots in gct.ini (a test)
       end
       -- The battle waits for everyone to load, up to this long; the mod
       -- starts it as soon as they have (mission.lua).
-      prefs.iWarmUp = 120
+      if not stock then prefs.iWarmUp = 120 end
       ScriptCB_SetNetGameDefaults(prefs)
+      local shown = {}
+      for k, v in pairs(prefs) do
+         if k ~= "PasswordStr" and (type(v) == "number" or type(v) == "boolean") then
+            table.insert(shown, tostring(k) .. "=" .. tostring(v))
+         end
+      end
+      table.sort(shown)
+      battle_log("game settings " .. table.concat(shown, " ") .. ", rules " .. battle_rules())
    end
    battle_set_side()
    ScriptCB_SetGameRules(battle_rules())
    gct_ticket_mult_battle()
    ScriptCB_SetMissionNames(map, nil)
+   battle_release_controller()
+   if GCT_Config("MissionSetup") == "0" and ScriptCB_ClearMissionSetup then
+      ScriptCB_ClearMissionSetup() -- [Net] MissionSetup=0 in gct.ini (a test)
+      battle_log("MissionSetup=0: the galaxy's battle setup (units bought, planet) cleared for this battle (a test)")
+   end
    ScriptCB_BeginLobby()
 end
 
@@ -1812,6 +2023,11 @@ local function battle_host_tick()
       if not battle.rema_packed then
          battle.rema_packed = true
          gct_rema_pack_save()
+         battle_release_controller() -- again: the cards screen may have taken it
+         if GCT_Config("MissionSetup") == "0" and ScriptCB_ClearMissionSetup then
+            ScriptCB_ClearMissionSetup() -- again: the cards save it before the battle
+            battle_log("MissionSetup=0: battle setup cleared again before the launch (a test)")
+         end
       end
       ScriptCB_UpdateLobby(nil)
       ScriptCB_LaunchLobby()
@@ -1830,6 +2046,19 @@ end
 -- galaxy read every value one place off (its start-up script failed and the
 -- game was left with no galaxy). Done here as Remaster's battle start does.
 function gct_rema_pack_save()
+   if GCT_Config("GalaxyState") == "0" and ScriptCB_IsMetagameStateSaved and ScriptCB_IsMetagameStateSaved() then
+      -- [Net] GalaxyState=0 in gct.ini (a test): the battle starts with no
+      -- galaxy saved, as a match from the multiplayer menu does. The galaxy
+      -- does not come back after this battle.
+      if type(rema_database) == "table" then
+         ScriptCB_SaveMetagameState({ isRemaDatabase = true, data = rema_database.data,
+                                      scripts_IF = rema_database.scripts_IF, scripts_IG = rema_database.scripts_IG })
+      elseif ScriptCB_ClearMetagameState then
+         ScriptCB_ClearMetagameState()
+      end
+      GCT_Log("battle: GalaxyState=0: no galaxy saved during this battle (a test; quit the game after it)")
+      return
+   end
    if type(rema_database) ~= "table" or not ScriptCB_IsMetagameStateSaved or not ScriptCB_IsMetagameStateSaved() then
       return
    end
@@ -1844,10 +2073,22 @@ function gct_rema_pack_save()
       GCT_Log("battle: the galaxy save has " .. tostring(v.n) .. " values; the Remaster settings were not added")
       return
    end
+   -- [Net] RemaPack in gct.ini (a test): 2 leaves out the addon battle
+   -- scripts the Remaster mod would run in the battle.
+   local game_scripts = rema_database.scripts_IG
+   if GCT_Config("RemaPack") == "2" then
+      game_scripts = {}
+   end
+   local names = {}
+   for _, name in ipairs(type(rema_database.scripts_IG) == "table" and rema_database.scripts_IG or {}) do
+      table.insert(names, tostring(name))
+   end
    ScriptCB_SaveMetagameState({ isRemaDatabase = true, data = rema_database.data,
-                                scripts_IF = rema_database.scripts_IF, scripts_IG = rema_database.scripts_IG },
+                                scripts_IF = rema_database.scripts_IF, scripts_IG = game_scripts },
                               unpack(v))
-   GCT_Log("battle: the Remaster mod's settings put in front of the galaxy, as its own battle start does")
+   GCT_Log("battle: the Remaster mod's settings put in front of the galaxy, as its own battle start does; addon battle scripts: " ..
+           (table.getn(names) > 0 and table.concat(names, ", ") or "none") ..
+           (game_scripts ~= rema_database.scripts_IG and " (left out for this test)" or ""))
 end
 
 -- Player: this machine's side, the units each side may use and the bonuses,
@@ -1921,6 +2162,7 @@ local function battle_join_tick()
       end
       if GCT_BattlePrepareJoin then GCT_BattlePrepareJoin() end
       battle_prepare_join()
+      battle_release_controller()
       gct_browser_open = true
       ScriptCB_PushScreen("ifs_mp_sessionlist")
       battle.list_name = battle_session_name(battle.pass)
@@ -2195,6 +2437,10 @@ local function host_screen_opens(screen, team, extra, actor_override)
    for k, v in pairs(extra or {}) do
       m[k] = v
    end
+   if screen == "card" and actor ~= "" then
+      m.left = clock.kCardSeconds -- a player picks: 60 s, as in Alpha5k's MPGC
+   end
+   clock.pick_from(m)
    broadcast(m)
    gct_last_bscreen = m
    gct_pick = { screen = screen, team = team, actor = actor }
@@ -2207,6 +2453,7 @@ end
 local function host_finish_pick(choice)
    local p = gct_pick
    gct_pick = nil
+   clock.pick_from(nil)
    GCT_Log("battle screen " .. p.screen .. " done (" .. tostring(choice) .. ")")
    if p.screen == "intro" then
       local screen = ifs_freeform_battle
@@ -2273,8 +2520,9 @@ function gct_host_pick_message(from, m)
 end
 
 function gct_host_check_pick()
-   -- A player who dropped (and may be coming back) gets longer.
-   local limit = kPickSeconds
+   -- A card pick has 60 s; a player who dropped (and may be coming back)
+   -- gets longer.
+   local limit = (gct_pick and gct_pick.screen == "card") and clock.kCardSeconds or kPickSeconds
    if gct_pick and gct_pick.actor ~= "" then
       local here = false
       for _, peer in ipairs((turn_state() or {}).seats or {}) do
@@ -2284,9 +2532,14 @@ function gct_host_check_pick()
          limit = 300
       end
    end
-   if gct_pick and GCT_NetIsHost() and gct_pick.actor ~= GCT_NetSelf() and gct_pick.actor ~= ""
-      and gct_pick.screen ~= "summary" and gct_pick.screen ~= "result" and now() - pick_since > limit then
-      GCT_Log("no battle choice from " .. GCT_NetName(gct_pick.actor) .. " in " .. kPickSeconds .. " s; the host goes on")
+   -- The host's own picks wait for it, except its card (the card clock is
+   -- for everyone).
+   if gct_pick and GCT_NetIsHost() and (gct_pick.actor ~= GCT_NetSelf() or gct_pick.screen == "card")
+      and gct_pick.actor ~= "" and gct_pick.screen ~= "summary" and gct_pick.screen ~= "result"
+      and now() - pick_since > limit then
+      local who = gct_pick.actor == GCT_NetSelf() and "the host" or GCT_NetName(gct_pick.actor)
+      GCT_Log("no battle choice from " .. who .. " in " .. limit .. " s; the host goes on" ..
+              (gct_pick.screen == "card" and " with no card" or ""))
       host_finish_pick(nil)
    end
 end
@@ -2295,7 +2548,15 @@ end
 wrap(ifs_freeform_battle, "Enter", function(original)
    return function(self, a, b)
       local r = original(self, a, b)
-      host_screen_opens("intro", ifs_freeform_main.playerTeam, { planet = ifs_freeform_main.planetSelected })
+      -- The AI's attack (a versus side with no player): the defending
+      -- player presses on, as against the AI in single player. It waited on
+      -- the AI before, which never presses anything, and the galaxy stuck.
+      local team = ifs_freeform_main.playerTeam
+      local actor = team and team_leader(team)
+      if actor == "" then
+         actor = team_leader(3 - team)
+      end
+      host_screen_opens("intro", team, { planet = ifs_freeform_main.planetSelected }, actor)
       return r
    end
 end)
@@ -2950,7 +3211,25 @@ local function battle_screens_open()
       or ScriptCB_IsScreenInStack("ifs_freeform_summary")
 end
 
+-- This player's mouse settings from their profile (sensitivity, turn
+-- assist), kept for the battle (mission.lua puts them back in place). A
+-- battle the mod starts skips the game's multiplayer menus, which apply
+-- them, and the host's battles felt dull to aim; normal multiplayer was fine.
+function gct_note_mouse_prefs()
+   if not (ScriptCB_GetMouseSensitivity and gct_online()) then
+      return
+   end
+   local sens = ScriptCB_GetMouseSensitivity()
+   local assist = ScriptCB_GetMouseTurnAssist and ScriptCB_GetMouseTurnAssist() or nil
+   if sens ~= gct_mouse_sens or assist ~= gct_mouse_assist then
+      gct_mouse_sens, gct_mouse_assist = sens, assist
+      GCT_KeepSet("mouse_prefs", { sens = sens, assist = assist })
+      GCT_Log("mouse settings in the menus: sensitivity " .. tostring(sens) .. ", turn assist " .. tostring(assist))
+   end
+end
+
 function gct_on_frame()
+   gct_note_mouse_prefs()
    if GCT_NetIsHost() and not battle and ScriptCB_IsScreenInStack("ifs_freeform_battle_card") then
       gct_battle_prepare() -- the online setup starts while the cards are picked
    end
@@ -2984,8 +3263,11 @@ function gct_on_frame()
       gct_host_check_pick()
       gct_host_result_timer()
       host_check_afk()
+      clock.host_frame(turn_state())
+      clock.refresh()
       return
    end
+   clock.refresh()
    gct_apply_queued_deltas()
    if GCT_KeepGet("need_ready") and ScriptCB_IsScreenInStack("ifs_freeform_main") and host_id() then
       GCT_KeepSet("need_ready", nil)
@@ -3264,26 +3546,41 @@ wrap(ifs_freeform_main, "UpdatePlayerText", function(original)
          return -- the galaxy is not set up yet
       end
       original(self, elem)
-      local t = turn_state()
-      if t and elem and elem.name and not GCT_NetIsHost() and
-         (GCT_KeepGet("battle_soon") or GCT_KeepGet("battle_live")) then
-         -- A player waiting for the host's battle (not a popup: an open popup
-         -- keeps the game from loading the battle).
-         IFText_fnSetUString(elem.name, ScriptCB_tounicode("Waiting for the battle..."))
-      elseif t and t.actor ~= "" and elem and elem.name then
-         local text
-         if t.actor == GCT_NetSelf() and not gct_waiting_for_host then
-            text = "Your turn"
-         else
-            text = clean_name(t.names and t.names[t.actor]) .. "'s turn"
-         end
-         if t.warn == t.actor then
-            text = text .. " (idle)"
-         end
-         IFText_fnSetUString(elem.name, ScriptCB_tounicode(text))
-      end
+      gct_player_elem = elem -- the screen on top shows this one; the clock redraws its name
+      gct_turn_label(elem)
    end
 end)
+
+-- Whose turn it is (and the time left), in the player text's name line.
+-- The clock calls only this every second: the game's whole UpdatePlayerText
+-- also sets the faction seal's texture, and doing that every second made
+-- the galaxy stutter (a 100 ms hitch each time, 0.9.36).
+function gct_turn_label(elem)
+   local t = turn_state()
+   if not (t and elem and elem.name) then
+      return
+   end
+   if not GCT_NetIsHost() and (GCT_KeepGet("battle_soon") or GCT_KeepGet("battle_live")) then
+      -- A player waiting for the host's battle (not a popup: an open popup
+      -- keeps the game from loading the battle).
+      IFText_fnSetUString(elem.name, ScriptCB_tounicode("Waiting for the battle..."))
+   elseif t.actor ~= "" then
+      local text
+      if t.actor == GCT_NetSelf() and not gct_waiting_for_host then
+         text = "Your turn"
+      else
+         text = clean_name(t.names and t.names[t.actor]) .. "'s turn"
+      end
+      if t.warn == t.actor then
+         text = text .. " (idle)"
+      end
+      local time_left = gct_turn_clock and gct_turn_clock.text()
+      if time_left then
+         text = text .. "  " .. time_left
+      end
+      IFText_fnSetUString(elem.name, ScriptCB_tounicode(text))
+   end
+end
 
 -- Ending a turn: the host does it for real and tells everyone; a player asks
 -- the host, after sending the last of their changes.

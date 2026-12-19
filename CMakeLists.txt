@@ -52,6 +52,8 @@ add_library(gct SHARED
    src/gct/lua_bridge.cpp
    src/gct/gc_sync.cpp
     src/gct/battle.cpp
+   src/gct/battle_fixes.cpp
+   src/gct/voice.cpp
    src/gct/net_trace.cpp
    src/gc/value.cpp
    src/net/wire.cpp
@@ -59,7 +61,7 @@ add_library(gct SHARED
    src/net/steam_transport.cpp
    src/net/net.cpp
 )
-target_link_libraries(gct PRIVATE bcrypt detours ws2_32)
+target_link_libraries(gct PRIVATE bcrypt detours ws2_32 winmm)
 
 # --- gct_peer.exe: stand-in second player for the network tests ------------
 add_executable(gct_peer

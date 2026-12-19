@@ -32,6 +32,8 @@
 #include "lua_bridge.hpp"
 #include "gc_sync.hpp"
 #include "battle.hpp"
+#include "battle_fixes.hpp"
+#include "voice.hpp"
 #include "lua_api.hpp"
 #include "../net/net.hpp"
 
@@ -89,6 +91,48 @@ static void __cdecl h_MovieOpen()
    o_MovieOpen();
 }
 
+// The server list's "remove a game" loop (CNetFindGame::RemoveGameByAddress)
+// re-reads the first game every time round, so when the game to remove is
+// not first it never ends and the game freezes. Players search that list for
+// every online battle. This is Alpha5k's fix from FC-Plugins (MIT): the loop
+// takes the next game before comparing. Applied only over the exact stock
+// bytes; an exe that already has a fix, or another mod's change there, is
+// left alone.
+static void fix_server_list_remove_loop()
+{
+   static const unsigned char kStock[42] = {
+      0x8B, 0x4D, 0xF4, 0x8B, 0x51, 0x0C, 0x89, 0x55, 0xE8, 0x83, 0x7D, 0xE8, 0x00, 0x74, 0x49,
+      0x8B, 0x45, 0xF4, 0x8B, 0x48, 0x0C, 0x89, 0x4D, 0xFC, 0x8D, 0x95, 0x68, 0xFE, 0xFF, 0xFF,
+      0x52, 0x8B, 0x4D, 0xFC, 0xE8, 0xFF, 0xE8, 0xFF, 0xFF, 0x0F, 0xB6, 0xC0};
+   // Same compare call (relative, to the same target); no absolute addresses.
+   static const unsigned char kFixed[42] = {
+      0x8B, 0x45, 0xF4, 0x8B, 0x48, 0x0C, 0x85, 0xC9, 0x74, 0x4E, 0x89, 0x4D, 0xFC, 0x8B, 0x50,
+      0x04, 0x89, 0x55, 0xF4, 0x8D, 0x95, 0x68, 0xFE, 0xFF, 0xFF, 0x52, 0xE8, 0x07, 0xE9, 0xFF,
+      0xFF, 0x0F, 0xB6, 0xC0, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+   unsigned char* code = game_ptr<unsigned char*>(addr::NetFindGame_RemoveLoop);
+   if (memcmp(code, kFixed, sizeof(kFixed)) == 0) {
+      log_line("Server list: the remove-a-game fix is already in this exe");
+      return;
+   }
+   // SWBF2 Unlocked Framerate changes one byte here (the loop's jz becomes
+   // jnz). 0.9.36 replaced that with Alpha's loop, and on that
+   // exe every menu stuttered from start-up; this was the only change there
+   // for that exe, so its own change is left alone again, as in 0.9.35.
+   if (memcmp(code, kStock, sizeof(kStock)) != 0) {
+      log_line("Server list: the remove-a-game code is not the stock code (another patch); left alone");
+      return;
+   }
+   DWORD old = 0;
+   if (!VirtualProtect(code, sizeof(kFixed), PAGE_EXECUTE_READWRITE, &old)) {
+      log_line("Server list: could not apply the remove-a-game fix");
+      return;
+   }
+   memcpy(code, kFixed, sizeof(kFixed));
+   VirtualProtect(code, sizeof(kFixed), old, &old);
+   FlushInstructionCache(GetCurrentProcess(), code, sizeof(kFixed));
+   log_line("Server list: fixed the freeze when a listed game goes away (Alpha5k's fix)");
+}
+
 // SpawnDisplay::GetTeamSelection: the side select's choice, read when it is
 // clicked (1 team 1, 2 team 2, 3 Auto, 4 spectate, 0 none). The choice is the
 // button the mouse was last over, so passing over the other side just before
@@ -132,6 +176,78 @@ static const char* state_name(unsigned hash)
    return "unknown";
 }
 
+// ---- Frame timing ----
+// How long the mod's own work takes each frame, and how long frames take.
+// Logged (at most every 5 s) only when a frame was slow, so a stutter shows
+// in gct.log with what the mod was doing at the time.
+struct FrameTiming {
+   LARGE_INTEGER freq{}, last{};
+   double window_start = 0;
+   int frames = 0;
+   double worst_frame = 0, mod_sum = 0, mod_worst = 0;
+   double net_worst = 0, voice_worst = 0, lua_worst = 0, game_worst = 0, poll_worst = 0;
+   // Frame pacing in battles: frames well over the usual length show as
+   // choppiness even when the frame rate is fine.
+   double frame_sum = 0, game_sum = 0;
+   int over12 = 0, over20 = 0, over33 = 0;
+};
+static bool g_timing_battle = false; // this frame is in a battle
+static FrameTiming g_timing;
+
+static double seconds_now()
+{
+   if (!g_timing.freq.QuadPart) QueryPerformanceFrequency(&g_timing.freq);
+   LARGE_INTEGER t;
+   QueryPerformanceCounter(&t);
+   return (double)t.QuadPart / (double)g_timing.freq.QuadPart;
+}
+
+static void timing_frame(double frame_start, double game_s, double net_s, double voice_s, double lua_s)
+{
+   FrameTiming& t = g_timing;
+   const double now = seconds_now();
+   static double last_frame = 0;
+   const double frame = last_frame ? frame_start - last_frame : 0;
+   last_frame = frame_start;
+   if (!t.window_start) t.window_start = now;
+   const double mod = net_s + voice_s + lua_s;
+   t.frames++;
+   if (frame > t.worst_frame) t.worst_frame = frame;
+   t.frame_sum += frame;
+   t.game_sum += game_s;
+   if (frame > 0.012) t.over12++;
+   if (frame > 0.020) t.over20++;
+   if (frame > 0.033) t.over33++;
+   t.mod_sum += mod;
+   if (mod > t.mod_worst) t.mod_worst = mod;
+   if (net_s > t.net_worst) t.net_worst = net_s;
+   const double poll = net_last_poll_ms() / 1000.0;
+   if (poll > t.poll_worst) t.poll_worst = poll;
+   if (voice_s > t.voice_worst) t.voice_worst = voice_s;
+   if (lua_s > t.lua_worst) t.lua_worst = lua_s;
+   if (game_s > t.game_worst) t.game_worst = game_s;
+   if (now - t.window_start < 5.0) return;
+   if (g_timing_battle && t.frames > 1 && t.worst_frame < 1.0) {
+      log_line("Battle frame pacing (last 5 s): %d frames, %.1f ms average; %d over 12 ms, %d over 20 ms, %d over 33 ms; "
+               "longest %.1f ms; the game's own update avg %.2f ms; mod work avg %.3f ms",
+               t.frames, t.frame_sum / t.frames * 1000, t.over12, t.over20, t.over33, t.worst_frame * 1000,
+               t.game_sum / t.frames * 1000, t.mod_sum / t.frames * 1000);
+   }
+   if (t.worst_frame > 0.05 || t.mod_worst > 0.004) {
+      log_line("Frame timing (last 5 s): %d frames, slowest frame %.0f ms (the game's own update up to %.1f ms); "
+               "mod work per frame avg %.2f ms, worst %.1f ms (network %.1f of which Steam %.1f, voice %.1f, Lua %.1f)",
+               t.frames, t.worst_frame * 1000, t.game_worst * 1000, t.mod_sum / t.frames * 1000, t.mod_worst * 1000,
+               t.net_worst * 1000, t.poll_worst * 1000, t.voice_worst * 1000, t.lua_worst * 1000);
+   }
+   const LARGE_INTEGER keep = t.freq;
+   t = FrameTiming();
+   t.freq = keep;
+   t.window_start = now;
+}
+
+static double g_game_update_s = 0; // the game's own GameState::Update, this frame
+static double g_frame_start = 0;
+
 // Runs once per frame on the main thread, after the game's own update.
 static void on_frame()
 {
@@ -153,9 +269,14 @@ static void on_frame()
       }
    }
 
+   const double t0 = seconds_now();
    net_update();
+   const double t1 = seconds_now();
 
    const unsigned state = *game_ptr<const unsigned*>(addr::GameState_mCurrentStateHash);
+   voice_frame(state == addr::kStateHashMission);
+   g_timing_battle = state == addr::kStateHashMission;
+   const double t2 = seconds_now();
    if (state != last_state) {
       last_state = state;
       log_line("Game state: %s (0x%08X)", state_name(state), state);
@@ -168,15 +289,42 @@ static void on_frame()
    }
 
    lua_bridge_on_frame(state, *game_ptr<lua_State**>(addr::LuaHelper_mState));
+   const double t3 = seconds_now();
+   timing_frame(g_frame_start, g_game_update_s, t1 - t0, t2 - t1, t3 - t2);
 }
 
 static bool __cdecl h_Update()
 {
+   g_frame_start = seconds_now();
    battle_apply_start_team();
    const bool keep_running = o_Update();
    battle_apply_start_team();
+   g_game_update_s = seconds_now() - g_frame_start;
    on_frame();
    return keep_running;
+}
+
+// Points the game loop's call to GameState::Update at h_Update instead of
+// patching the function's first bytes, which other mods hook too (Fusion
+// Cutter checks them and hooks there). Only over the stock call; if another
+// mod changed it, the mod hooks the function as before.
+static bool redirect_update_call()
+{
+   unsigned char* at = game_ptr<unsigned char*>(addr::GameLoop_CallUpdate);
+   if (at[0] != 0xE8) return false;
+   int32_t rel = 0;
+   memcpy(&rel, at + 1, 4);
+   const uintptr_t target = (uintptr_t)at + 5 + rel;
+   if (target != (uintptr_t)game_ptr<void*>(addr::GameState_Update)) return false;
+   const int32_t new_rel = (int32_t)((uintptr_t)&h_Update - ((uintptr_t)at + 5));
+   DWORD old = 0;
+   if (!VirtualProtect(at + 1, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+   o_Update = (Update_t)target;
+   memcpy(at + 1, &new_rel, 4);
+   VirtualProtect(at + 1, 4, old, &old);
+   FlushInstructionCache(GetCurrentProcess(), at, 5);
+   log_line("Hook on:  GameState::Update (its call in the game loop, at 0x%08X)", (unsigned)(uintptr_t)at);
+   return true;
 }
 
 struct NativeHook {
@@ -250,10 +398,13 @@ static LuaHook g_lua_hooks[] = {
    {"ScriptCB_LaunchLobby", addr::ScriptCB_LaunchLobby, "host starts match", lua_wrapper<5>, nullptr, nullptr},
 };
 
-// True if the saved Galactic Conquest state starts with the Remaster mod's
-// settings table. Reads the save without changing it (the game's load only
-// copies the stored values onto the stack).
-static bool remaster_settings_stored(lua_CFunction load, lua_State* L)
+// Reads the save without changing it (the game's load only copies the
+// stored values onto the stack).
+// What a read of the saved galaxy would return, looked at without keeping it:
+// true when it is not a galaxy (the Remaster mod's settings in front, or
+// fewer values than a galaxy, or values that are almost all empty, as the
+// Remaster mod leaves after a multiplayer match).
+static bool not_a_galaxy_stored(lua_CFunction load, lua_State* L)
 {
    const int top = lua::gettop(L);
    const int n = load(L);
@@ -262,9 +413,13 @@ static bool remaster_settings_stored(lua_CFunction load, lua_State* L)
       lua::pushstring(L, "isRemaDatabase");
       lua::gettable(L, top + 1);
       rema = lua::toboolean(L, -1) != 0;
+      lua::settop(L, top + n);
    }
+   int filled = 0;
+   for (int i = 1; i <= n; i++)
+      if (lua::type(L, top + i) != addr::LUA_TNIL) filled++;
    lua::settop(L, top);
-   return rema;
+   return rema || n < 26 || filled < 10;
 }
 
 static int call_lua_hook(int index, lua_State* L)
@@ -282,10 +437,10 @@ static int call_lua_hook(int index, lua_State* L)
    // save, in front of the galaxy (a table with isRemaDatabase set), and
    // reads them back as the menus load. That read is not the galaxy opening,
    // so the galaxy-load work waits for the real one.
-   if (index == 3 && h.before && remaster_settings_stored(h.original, L)) {
+   if (index == 3 && h.before && not_a_galaxy_stored(h.original, L)) {
       static bool noted = false;
       if (!noted) {
-         log_line("Galactic Conquest load: the Remaster mod reading its settings; not the galaxy opening");
+         log_line("Galactic Conquest load: no galaxy saved (another mod's settings); not the galaxy opening");
          noted = true;
       }
    } else if (h.before) {
@@ -419,11 +574,15 @@ void hooks_install(uintptr_t exe_base, const char* ini_path)
 
    const NativeHook native[] = {
       {"LuaHelper::InitState", addr::LuaHelper_InitState, (void**)&o_InitState, (void*)h_InitState},
-      {"GameState::Update", addr::GameState_Update, (void**)&o_Update, (void*)h_Update},
       {"NetGame::HostChangePregame", addr::NetGame_HostChangePregame, (void**)&o_HostChangePregame,
        (void*)h_HostChangePregame},
    };
    for (const NativeHook& h : native) install_native(h);
+   if (!redirect_update_call()) {
+      install_native({"GameState::Update", addr::GameState_Update, (void**)&o_Update, (void*)h_Update});
+   }
+   fix_server_list_remove_loop();
+   battle_fixes_install(ini_path);
    // Only if it really reads the movie's file name where expected.
    if (battle_code_refers_to(addr::GameMovie_Open, addr::GameMovie_sFilename, 16)) {
       install_native({"GameMovie::Open", addr::GameMovie_Open, (void**)&o_MovieOpen, (void*)h_MovieOpen});

@@ -21,8 +21,11 @@ end
 
 local kMaxText = 80
 local kKeep = 30
-local kShow = 4          -- lines at the top of the screen
-local kShowTicks = 100   -- each shows about 10 seconds (all of them while typing)
+-- Lines, time and place follow Alpha5k's MPGC chat HUD (FC-Plugins, MIT):
+-- the battle chat's message history, 8 lines for 15 seconds, below the
+-- Galactic Conquest title.
+local kShow = 8          -- lines at the top of the screen
+local kShowTicks = 150   -- each shows about 15 seconds (all of them while typing)
 local kKeyT, kKeyt = 84, 116
 
 local ticks = 0
@@ -101,11 +104,65 @@ function gct_chat_note(text)
    add_line("Galactic Conquest", ui.safe_text(text, 80))
 end
 
+-- Voice chat commands, typed in the chat (handled here, never sent):
+--   /voice          whether voice chat is on, and the talk key
+--   /voice on|off   turns voice chat on or off on this machine
+--   /mute name      mutes a player (the start of their name is enough)
+--   /unmute name    their volume back to 100%
+--   /volume name N  their volume, 0 to 200 percent
+local function voice_player(part)
+   part = string.lower(part or "")
+   if part == "" or not gct_voice_players then
+      return nil
+   end
+   for _, p in ipairs(gct_voice_players()) do
+      if string.sub(string.lower(p.name), 1, string.len(part)) == part then
+         return p
+      end
+   end
+   return nil
+end
+
+local function voice_command(text)
+   if not GCT_VoiceEnabled then
+      return false
+   end
+   local _, _, cmd, rest = string.find(text, "^/(%a+)%s*(.*)$")
+   cmd = cmd and string.lower(cmd)
+   if cmd == "voice" then
+      if rest == "on" or rest == "off" then
+         GCT_VoiceSetEnabled(rest == "on")
+      end
+      gct_chat_note(GCT_VoiceEnabled() and ("Voice chat is on: hold " .. GCT_VoiceKey() .. " to talk.") or
+                    "Voice chat is off (/voice on turns it back on).")
+      return true
+   elseif cmd == "mute" or cmd == "unmute" or cmd == "volume" then
+      local name, number = rest, nil
+      if cmd == "volume" then
+         local _, _, n, v = string.find(rest, "^(.-)%s+(%d+)%%?$")
+         name, number = n, tonumber(v)
+      end
+      local p = voice_player(name)
+      if not p then
+         gct_chat_note("No player whose name starts with \"" .. ui.safe_text(name or "", 20) .. "\".")
+         return true
+      end
+      local v = (cmd == "mute" and 0) or (cmd == "unmute" and 100) or math.max(0, math.min(200, number or 100))
+      GCT_VoiceSetVolume(p.id, v)
+      gct_chat_note(p.name .. ": " .. ((v == 0) and "muted" or ("volume " .. v .. "%")))
+      return true
+   end
+   return false
+end
+
 -- This machine's line.
 function gct_chat_send(text)
    text = clean(text)
    if not text then
       return false
+   end
+   if string.sub(text, 1, 1) == "/" and voice_command(text) then
+      return true -- a voice command: for this machine only
    end
    if GCT_NetIsHost() then
       if not rate_ok(GCT_NetSelf()) then
@@ -177,7 +234,7 @@ end
 -- runs). The troop and bonus screens are built the first time they open;
 -- adding lines to them before that closed the game.
 local kScreens = {
-   { name = "ifs_freeform_fleet", x = 0.03, y = 0.09 },
+   { name = "ifs_freeform_fleet", x = 0.06, y = 0.205 },
    { name = "gct_mp_room", x = 0.05, y = 0.53, hint = true },
 }
 local overlays = {} -- screen name -> { lines = { IFText... }, text = { last strings } }

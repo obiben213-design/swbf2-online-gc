@@ -259,6 +259,19 @@ int __cdecl GCT_NetName(lua_State* L)
    return 1;
 }
 
+// GCT_NetPing(id): the last round trip to that player in milliseconds, or nil.
+int __cdecl GCT_NetPing(lua_State* L)
+{
+   PeerId peer = 0;
+   const int ms = parse_peer(lua::tostring(L, 1), peer) ? net_ping_ms(peer) : -1;
+   if (ms < 0) {
+      lua::pushnil(L);
+   } else {
+      lua::pushnumber(L, (float)ms);
+   }
+   return 1;
+}
+
 // ---- Live galaxy deltas (5d) -------------------------------------------------
 // The host's Lua hands over the shared galaxy values ~10 times a second. Only
 // values whose encoding changed are sent, so nothing goes out while nothing
@@ -473,7 +486,9 @@ int __cdecl GCT_Config(lua_State* L)
    const char* name = lua::tostring(L, 1);
    char value[64] = {};
    if (name && (strcmp(name, "Mode") == 0 || strcmp(name, "AfkSeconds") == 0 ||
-                strcmp(name, "BattleRules") == 0) && g_ini_path[0])
+                strcmp(name, "BattleRules") == 0 || strcmp(name, "BattleBots") == 0 || strcmp(name, "RemaPack") == 0 || strcmp(name, "BattlePrefs") == 0 ||
+                strcmp(name, "HotController") == 0 || strcmp(name, "SoloOnline") == 0 || strcmp(name, "MissionSetup") == 0 ||
+                strcmp(name, "MetagameSide") == 0 || strcmp(name, "GalaxyState") == 0) && g_ini_path[0])
       read_ini_string("Net", name, value, sizeof(value), g_ini_path);
    if (value[0])
       lua::pushstring(L, value);
@@ -550,6 +565,7 @@ void gc_sync_register(lua_State* L)
    lua::set_global_function(L, "GCT_KeepGet", GCT_KeepGet);
    lua::set_global_function(L, "GCT_NetSelf", GCT_NetSelf);
    lua::set_global_function(L, "GCT_NetName", GCT_NetName);
+   lua::set_global_function(L, "GCT_NetPing", GCT_NetPing);
    lua::set_global_function(L, "GCT_GcChecksum", GCT_GcChecksum);
    lua::set_global_function(L, "GCT_GcSyncState", GCT_GcSyncState);
    lua::set_global_function(L, "GCT_GcProposeState", GCT_GcProposeState);

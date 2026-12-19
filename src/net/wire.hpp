@@ -36,6 +36,7 @@ constexpr size_t kMaxText = 4096;
 constexpr size_t kMaxSnapshotChunk = 30000;
 constexpr size_t kMaxSnapshot = 1 << 20; // a whole galaxy, all chunks together
 constexpr size_t kMaxControl = 8192;     // one turn or action message
+constexpr size_t kMaxVoice = 1100;       // one piece of compressed voice (fits one unreliable Steam packet)
 
 enum class Type : uint8_t {
    Hello = 1,   // first message both ways: protocol and mod version
@@ -46,6 +47,7 @@ enum class Type : uint8_t {
    Bye = 6,     // leaving on purpose
    Snapshot = 7, // host to players: one chunk of the whole galaxy state
    Control = 8,  // turn state, action requests and results (a gc::Value)
+   Voice = 9,    // compressed voice; players send it to the host, which passes it on
 };
 
 const char* type_name(uint8_t type);
@@ -89,6 +91,8 @@ struct Message {
    uint64_t snap_checksum = 0; // gc::checksum of the whole snapshot
    std::string snap_chunk;
    std::string control; // Control: encoded gc::Value, checked by gc_sync
+   uint64_t voice_speaker = 0; // Voice: 0 from a player; from the host, who is talking
+   std::string voice;          // Voice: Steam's compressed voice bytes
 };
 
 // Decodes one whole message (header + payload). Anything malformed returns
@@ -103,6 +107,7 @@ std::vector<uint8_t> make_test_seq(uint32_t seq, uint32_t session, uint32_t n);
 std::vector<uint8_t> make_text(uint32_t seq, uint32_t session, const std::string& text);
 std::vector<uint8_t> make_bye(uint32_t seq, uint32_t session);
 std::vector<uint8_t> make_control(uint32_t seq, uint32_t session, const std::vector<uint8_t>& value);
+std::vector<uint8_t> make_voice(uint32_t seq, uint32_t session, uint64_t speaker, const uint8_t* data, size_t size);
 std::vector<uint8_t> make_snapshot(uint32_t seq, uint32_t session, uint32_t id, uint32_t total, uint32_t offset,
                                    uint64_t checksum, const uint8_t* chunk, size_t chunk_size);
 

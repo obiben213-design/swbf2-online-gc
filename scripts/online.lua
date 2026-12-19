@@ -64,6 +64,7 @@ K.kModeNames = { coop = "Co-op", versus = "Versus" }
 K.kPrivacy = { "friends", "public", "code" }
 K.kPrivacyNames = { friends = "Friends only", public = "Public", code = "Join code only" }
 K.kAfk = { 120, 180, 300, 600 }
+K.kTimer = { 0, 1, 2, 3, 5, 10 } -- turn time limit in minutes (0: off), as in Alpha5k's MPGC
 
 local function settings()
    local s = GCT_KeepGet("host_settings")
@@ -121,8 +122,18 @@ local function set_title(screen, text)
    end
 end
 
-local function relayout(screen, layout)
-   screen.CurButton = ShowHideVerticalButtons(screen.buttons, layout) or screen.CurButton
+-- Shows the buttons that are not hidden. The highlight stays where it is
+-- (a screen redrawn once a second, or after a setting changed, used to jump
+-- back to its first button), except when the screen opens (`fresh`).
+local function relayout(screen, layout, fresh)
+   local keep = screen.CurButton
+   local first = ShowHideVerticalButtons(screen.buttons, layout)
+   local b = not fresh and keep and type(screen.buttons) == "table" and screen.buttons[keep]
+   if type(b) == "table" and not b.hidden then
+      screen.CurButton = keep
+   else
+      screen.CurButton = first or keep
+   end
    SetCurButton(screen.CurButton)
 end
 
@@ -130,7 +141,7 @@ local function enter_screen(this, bFwd, layout)
    if gIFShellScreenTemplate_fnEnter then
       gIFShellScreenTemplate_fnEnter(this, bFwd)
    end
-   relayout(this, layout)
+   relayout(this, layout, true)
 end
 
 local function accept_ok(this)
@@ -157,7 +168,7 @@ end
 
 -- A screen like the stock multiplayer ones, plus `lines` text lines above the
 -- buttons (the waiting room's player list, a status line).
-local function make_screen(name, layout, lines, handlers, buttons_y)
+local function make_screen(name, layout, lines, handlers, buttons_y, columns)
    local t = {
       nologo = 1,
       bg_texture = "iface_bgmeta_space",
@@ -171,10 +182,19 @@ local function make_screen(name, layout, lines, handlers, buttons_y)
          t.lines["l" .. i] = NewIFText({ font = "gamefont_small", textw = 520, texth = 22, x = -260,
                                          y = (i - 1) * 24, halign = "left", valign = "top",
                                          nocreatebackground = 1, string = "" })
+         -- Extra columns on each line (the waiting room's Side and Ping).
+         for j, c in ipairs(columns or {}) do
+            t.lines["l" .. i .. "c" .. j] = NewIFText({ font = "gamefont_small", textw = c.w, texth = 22,
+                                                       x = c.x, y = (i - 1) * 24, halign = c.align or "left",
+                                                       valign = "top", nocreatebackground = 1, string = "" })
+         end
       end
    end
    for k, v in pairs(handlers) do
       t[k] = v
+   end
+   if t.fnBuild then
+      t.fnBuild(t) -- more elements, made with the screen
    end
    local screen = NewIFShellScreen(t)
    screen.CurButton = AddVerticalButtons(screen.buttons, layout)
@@ -182,10 +202,14 @@ local function make_screen(name, layout, lines, handlers, buttons_y)
    return screen
 end
 
-local function set_line(screen, i, text)
-   local l = screen.lines and screen.lines["l" .. i]
+local function set_line(screen, i, text, column, color)
+   local l = screen.lines and screen.lines["l" .. i .. (column and ("c" .. column) or "")]
    if l then
       IFText_fnSetUString(l, U(text or ""))
+      if IFObj_fnSetColor then
+         color = color or { 255, 255, 255 }
+         IFObj_fnSetColor(l, color[1], color[2], color[3])
+      end
    end
 end
 
@@ -238,16 +262,17 @@ local function room_players_host()
       if s.mode == "versus" and id ~= GCT_NetSelf() then
          side = picks[id] or "other"
       end
-      table.insert(list, { id = id, name = GCT_NetName(id), side = side })
+      local ping = (id ~= GCT_NetSelf() and GCT_NetPing) and GCT_NetPing(id) or nil
+      table.insert(list, { id = id, name = GCT_NetName(id), side = side, ping = ping })
    end
    return list
 end
 
 -- ---- Screens ----------------------------------------------------------------------
 
-local hub_layout = new_layout("ifs.meta.title", { "rejoin", "find", "browse", "code", "friend", "host" })
-local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "players", "afk", "open" })
-local room_layout = new_layout("ifs.meta.title", { "start", "side", "leave" })
+local hub_layout = new_layout("ifs.meta.title", { "rejoin", "find", "browse", "code", "friend", "host", "voice" })
+local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "players", "afk", "timer", "open" })
+local room_layout = new_layout("ifs.meta.title", { "start", "side", "voice", "leave" })
 K.kFriendButtons = 8
 local friend_tags = {}
 for i = 1, K.kFriendButtons do
@@ -262,43 +287,97 @@ gct_mp_room = nil
 gct_mp_opts = nil
 gct_mp_friends = nil
 
+-- The waiting room, laid out like the game's own multiplayer lobby (as in
+-- Alpha5k's MPGC): the game's settings, then one row per player with their
+-- side and ping. Line 1 is the game, line 2 its rules (and join code),
+-- line 3 the column titles, lines 4 to 10 the players, line 11 a note.
+K.kRoomRows = 7
+K.kSideColor = { host = { 120, 180, 255 }, other = { 255, 120, 100 } }
+K.kGrey = { 170, 170, 170 }
+
+local function ping_color(ms)
+   if ms < 100 then
+      return { 120, 230, 120 }
+   elseif ms < 200 then
+      return { 240, 220, 100 }
+   end
+   return { 255, 110, 100 }
+end
+
 local function room_refresh(this)
    local s = settings()
    local host = hosting()
-   local players, mode, started
+   local players, mode, started, info
    if host then
       players, mode, started = room_players_host(), s.mode, room_started
+      info = { max = s.players, timer = s.timer, afk = s.afk }
    elseif type(gct_room) == "table" then
       players, mode, started = gct_room.players or {}, gct_room.mode, gct_room.started
+      info = gct_room
    else
-      players, mode = {}, nil
+      players, mode, info = {}, nil, {}
    end
    local head
    if host then
-      head = "Your game: " .. (K.kModeNames[s.mode] or s.mode) .. ", " .. (K.kPrivacyNames[s.privacy] or s.privacy) ..
-             ", up to " .. s.players .. " players"
+      head = "Your game: " .. (K.kModeNames[s.mode] or s.mode) .. ", " .. (K.kPrivacyNames[s.privacy] or s.privacy)
    elseif mode then
-      head = "Waiting for the host (" .. (K.kModeNames[mode] or "?") .. ")"
+      head = "Waiting for the host: " .. (K.kModeNames[mode] or "?")
    else
       head = "Joining..."
    end
+   if mode then
+      head = head .. ", " .. table.getn(players) .. (info.max and ("/" .. info.max) or "") .. " players"
+   end
    set_line(this, 1, head)
+   local rules = ""
+   if mode then
+      rules = "Turn time limit: " .. (((info.timer or 0) > 0) and (info.timer .. " min") or "off")
+      if info.afk then
+         rules = rules .. "    Idle limit: " .. math.floor(info.afk / 60) .. " min"
+      end
+   end
    local code = host and s.privacy == "code" and GCT_KeepGet("join_code")
-   set_line(this, 2, code and ("Join code: " .. string.sub(code, 1, 4) .. "-" .. string.sub(code, 5, 8) ..
-                               "   (give it to the players you want)") or "")
-   for i = 1, 8 do
+   if code then
+      rules = rules .. "    Join code: " .. string.sub(code, 1, 4) .. "-" .. string.sub(code, 5, 8)
+   end
+   set_line(this, 2, rules)
+   -- Column titles, as the game's lobby list has them.
+   local titles = mode and table.getn(players) > 0
+   set_line(this, 3, titles and "Player" or "", nil, K.kGrey)
+   set_line(this, 3, titles and "Side" or "", 1, K.kGrey)
+   set_line(this, 3, titles and "Ping" or "", 2, K.kGrey)
+   local n = table.getn(players)
+   for i = 1, K.kRoomRows do
       local p = players[i]
-      local text = ""
-      if p then
-         text = safe_text(p.name, 24)
+      local name, side, ping, side_color, ping_col = "", "", "", nil, nil
+      if i == K.kRoomRows and n > K.kRoomRows then
+         name = "and " .. (n - K.kRoomRows + 1) .. " more"
+      elseif p then
+         name = safe_text(p.name, 24) .. ((i == 1) and "  (host)" or "")
          if mode == "versus" then
-            text = text .. "   (" .. (p.side == "host" and "host's side" or "other side") .. ")"
+            side = (p.side == "host") and "Host's side" or "Other side"
+            side_color = K.kSideColor[p.side] or K.kSideColor.other
+         else
+            side = "Co-op"
          end
-         if i == 1 then
-            text = text .. "   - host"
+         if i == 1 and not host then
+            ping = "host"
+            ping_col = K.kGrey
+         elseif i == 1 then
+            ping = "-"
+         elseif type(p.ping) == "number" then
+            ping = p.ping .. " ms"
+            ping_col = ping_color(p.ping)
+         else
+            ping = "..."
+         end
+         if p.id == GCT_NetSelf() and i > 1 and not host then
+            name = name .. "  (you)"
          end
       end
-      set_line(this, i + 2, text)
+      set_line(this, i + 3, name)
+      set_line(this, i + 3, side, 1, side_color)
+      set_line(this, i + 3, ping, 2, ping_col)
    end
    local note = room_note
    if started and not host then
@@ -310,6 +389,7 @@ local function room_refresh(this)
    this.buttons.side.hidden = host or mode ~= "versus"
    set_label(this, "start", "Start")
    set_label(this, "side", "Switch side")
+   set_label(this, "voice", "Voice chat")
    set_label(this, "leave", "Leave")
    set_title(this, host and "Waiting room (you are hosting)" or "Waiting room")
    relayout(this, room_layout)
@@ -355,7 +435,7 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
       if hosting() then
          local s = settings()
          local msg = { kind = "room", mode = s.mode, started = room_started and true or nil,
-                       players = room_players_host() }
+                       players = room_players_host(), max = s.players, timer = s.timer, afk = s.afk }
          for _, p in ipairs(msg.players) do
             if p.id ~= GCT_NetSelf() then
                GCT_GcSend(p.id, msg)
@@ -407,6 +487,8 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
             end
          end
          GCT_GcSend(room_host, { kind = "room_side", side = (mine == "host") and "other" or "host" })
+      elseif this.CurButton == "voice" then
+         push(gct_mp_voice)
       elseif this.CurButton == "leave" then
          leave_room()
          ScriptCB_PopScreen("gct_mp_online") -- back to the hub
@@ -416,7 +498,8 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
       leave_room()
       ScriptCB_PopScreen("gct_mp_online")
    end,
-}, 0.78) -- below the player list and the chat lines
+}, 0.78, -- below the player list and the chat lines
+{ { x = 30, w = 140 }, { x = 170, w = 90, align = "right" } }) -- the Side and Ping columns
 
 local opts_from_find -- the settings were opened by Find Match finding nothing
 
@@ -427,6 +510,7 @@ local function opts_refresh(this)
    set_label(this, "privacy", "Who can join: " .. (K.kPrivacyNames[s.privacy] or s.privacy))
    set_label(this, "players", "Players: <  " .. s.players .. "  >   (up to 16)")
    set_label(this, "afk", "Idle time before passing the turn: " .. math.floor(s.afk / 60) .. " min")
+   set_label(this, "timer", "Turn time limit: " .. (((s.timer or 0) > 0) and (s.timer .. " min") or "Off"))
    set_label(this, "open", "Open the game")
    set_title(this, opts_from_find and "No open game found: host one" or "Host online Galactic Conquest")
    relayout(this, opts_layout)
@@ -444,9 +528,12 @@ function gct_opts_step(this, dir)
       s.privacy = next_in(K.kPrivacy, s.privacy, dir < 0)
    elseif this.CurButton == "afk" then
       s.afk = next_in(K.kAfk, s.afk, dir < 0)
+   elseif this.CurButton == "timer" then
+      s.timer = next_in(K.kTimer, s.timer or 0, dir < 0)
    else
       return
    end
+   GCT_KeepSet("host_settings", s) -- settings() is a copy: keep the change
    if ScriptCB_SndPlaySound then
       ScriptCB_SndPlaySound("shell_menu_enter")
    end
@@ -479,6 +566,8 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
          s.players = (s.players >= 16) and 2 or (s.players + 1)
       elseif this.CurButton == "afk" then
          s.afk = next_in(K.kAfk, s.afk)
+      elseif this.CurButton == "timer" then
+         s.timer = next_in(K.kTimer, s.timer or 0)
       elseif this.CurButton == "open" then
          -- Opened from Find Match and public: other players' Find Match can
          -- join it (and two such games become one).
@@ -611,10 +700,109 @@ local function fits(g, mode, era)
    return true
 end
 
+-- Lobby details for the browser: the galaxy's turn, the two sides, how it is
+-- won and the difficulty. Adapted from Alpha5k's MPGC host summary
+-- (FC-Plugins, MIT). The victory text is caught as the galaxy is set up and
+-- kept, as the setters do not run again when the galaxy reopens after a battle.
+local lobby_info = {}
+
+function lobby_info.wrap_victory()
+
+-- Alpha5k's Multiplayer GC (Fusion Cutter's MPGC) can be installed too. The
+-- two never share a game: everything here acts only in this mod's own online
+-- games (a Steam session of this mod), and MPGC acts only in its own.
+if type(ScriptCB_UpdateMPMetagame) == "function" then
+   log("Fusion Cutter's Multiplayer GC (MPGC) is installed too; this mod only acts in its own online games")
+end
+   local m = ifs_freeform_main
+   if type(m) ~= "table" or m.gct_victory_wrapped then
+      return
+   end
+   m.gct_victory_wrapped = true
+   local setters = {
+      { name = "SetVictoryPlanetLimit", key = "ifs.meta.custom.victory_total", planets = true },
+      { name = "SetVictoryBaseCapture", key = "ifs.meta.custom.victory_base" },
+      { name = "SetVictoryTurnLimit", key = "ifs.meta.custom.victory_turns_val", default = 10 },
+      { name = "SetVictoryResourceLimit", key = "ifs.meta.custom.victory_credits_val", default = 1000 },
+   }
+   for _, setter in ipairs(setters) do
+      local original, key, default, planets = m[setter.name], setter.key, setter.default, setter.planets
+      if type(original) == "function" then
+         m[setter.name] = function(this, a, b, c, d)
+            local r1, r2, r3 = original(this, a, b, c, d)
+            local text
+            if default and ScriptCB_usprintf then
+               text = ScriptCB_ununicode(ScriptCB_usprintf(key, ScriptCB_tounicode(tostring(a or default))))
+            elseif planets and a then
+               text = "Capture " .. tostring(a) .. " planets"
+            else
+               text = ScriptCB_ununicode(ScriptCB_getlocalizestr(key))
+            end
+            -- Turn and credit limits call the planet one first; the last one set is the goal.
+            GCT_KeepSet("gc_victory", safe_text(text, 48))
+            return r1, r2, r3
+         end
+      end
+   end
+end
+lobby_info.wrap_victory()
+
+-- The details while a galaxy is open (empty strings before one is).
+function lobby_info.values(playing)
+   local m = ifs_freeform_main
+   local prefs = ScriptCB_GetNetGameDefaults and ScriptCB_GetNetGameDefaults()
+   local diff = { "ifs.difficulty.easy", "ifs.difficulty.medium", "ifs.difficulty.hard" }
+   local out = { gct_turn = "", gct_sides = "", gct_win = "", gct_diff = "" }
+   if type(prefs) == "table" and diff[prefs.iDifficulty] then
+      out.gct_diff = safe_text(ScriptCB_ununicode(ScriptCB_getlocalizestr(diff[prefs.iDifficulty])), 16)
+   end
+   if playing and type(m) == "table" and type(m.teamCode) == "table" and m.teamCode[1] and m.teamCode[2] then
+      local names = {}
+      for team = 1, 2 do
+         names[team] = ScriptCB_ununicode(ScriptCB_getlocalizestr("common.sides." .. m.teamCode[team] .. ".name"))
+      end
+      out.gct_sides = safe_text(names[1] .. " vs " .. names[2], 48)
+      out.gct_turn = type(m.turnNumber) == "number" and tostring(m.turnNumber) or ""
+      out.gct_win = GCT_KeepGet("gc_victory") or ""
+   end
+   return out
+end
+
+-- One line for the browser title when a game is highlighted.
+function lobby_info.describe(g)
+   local parts = {}
+   if g.turn and g.turn ~= "" then
+      table.insert(parts, "Turn " .. g.turn)
+   end
+   for _, k in ipairs({ "sides", "win", "diff" }) do
+      local v = g[k]
+      if v and v ~= "" then
+         if k == "win" then
+            v = string.gsub(v, "^[Vv]ictory:?%s*", "") -- the title is short; the goal speaks for itself
+         end
+         table.insert(parts, v)
+      end
+   end
+   -- About 52 characters fit in the browser's title bar: whole details, in
+   -- order, as long as they fit (no word cut in half).
+   local text = ""
+   for _, part in ipairs(parts) do
+      local longer = (text == "") and part or (text .. ", " .. part)
+      if string.len(longer) <= 52 then
+         text = longer
+      end
+   end
+   return text ~= "" and safe_text(text, 52) or nil
+end
+
 local function game_label(g)
    local era = K.kEraNames[g.era or ""] or "era not picked yet"
+   local playing = ""
+   if g.state == "playing" then
+      playing = (g.turn and g.turn ~= "") and (", turn " .. g.turn) or ", playing"
+   end
    return safe_text(g.name, 18) .. "  -  " .. (K.kModeNames[g.mode or ""] or "?") .. ", " .. era .. ", " ..
-          (g.members or 0) .. "/" .. (g.max or 0) .. ((g.state == "playing") and ", playing" or "")
+          (g.members or 0) .. "/" .. (g.max or 0) .. playing
 end
 
 -- The browser: public games, refreshed on entering and on Refresh.
@@ -661,6 +849,18 @@ gct_mp_browse = make_screen("gct_mp_browse", browse_layout, 0, {
    Update = function(this, fDt)
       if gIFShellScreenTemplate_fnUpdate then
          gIFShellScreenTemplate_fnUpdate(this, fDt)
+      end
+      -- The highlighted game's details (turn, sides, goal, difficulty) as the title.
+      if not browse_searching and this.CurButton ~= this.gct_described then
+         this.gct_described = this.CurButton
+         local i = tonumber(string.sub(this.CurButton or "", 2))
+         local text = i and string.sub(this.CurButton, 1, 1) == "g" and browse_list[i] and
+                      lobby_info.describe(browse_list[i])
+         if text then
+            set_title(this, text)
+         elseif table.getn(browse_list) > 0 then
+            set_title(this, "Open games")
+         end
       end
       if browse_searching then
          local found = GCT_NetLobbyResults()
@@ -883,6 +1083,200 @@ gct_mp_code = make_screen("gct_mp_code", code_layout, 0, {
    end,
 })
 
+-- ---- Voice chat screen ---------------------------------------------------------------
+-- Voice chat on or off on this machine, push to talk or always on, the
+-- talk key (press the button, then the key), and a volume slider for each other
+-- player, like the game's own sound options (drag or click on a slider;
+-- 100% in the middle, up to 200%, all the way left mutes). Volumes are saved
+-- per Steam account. The same can be done with chat commands on the galaxy
+-- (chat.lua): /voice off, /mute name, /volume name 50.
+
+K.kVoiceRows = 8
+K.voice_layout = new_layout("ifs.meta.title", { "toggle", "mic", "key" })
+K.kVoiceRowY = 30 -- pixels between player rows
+
+-- The other players in this game (host: its seats; player: the host's
+-- waiting room list, or the galaxy's seats), as { id, name }.
+function gct_voice_players()
+   local ids = {}
+   if hosting() then
+      for _, p in ipairs(room_players_host()) do
+         table.insert(ids, p.id)
+      end
+   elseif type(gct_room) == "table" and type(gct_room.players) == "table" then
+      for _, p in ipairs(gct_room.players) do
+         table.insert(ids, p.id)
+      end
+   end
+   local t = GCT_KeepGet("turn")
+   if table.getn(ids) == 0 and type(t) == "table" and type(t.seats) == "table" then
+      ids = t.seats
+   end
+   local list = {}
+   for _, id in ipairs(ids) do
+      if type(id) == "string" and id ~= GCT_NetSelf() then
+         table.insert(list, { id = id, name = safe_text(GCT_NetName(id), 20) })
+      end
+   end
+   return list
+end
+
+-- The player rows (a name, a slider, the percent), built with the screen.
+local function voice_build_rows(t)
+   if not (NewHSlider and HSlider_MoveThumb and HSlider_fnSetAlpha and IFObj_fnSetVis) then
+      return -- no sliders in this game's scripts: the screen keeps only its on/off button
+   end
+   t.rows = NewIFContainer({ ScreenRelativeX = 0.5, ScreenRelativeY = 0.5 })
+   for i = 1, K.kVoiceRows do
+      local y = (i - 1) * K.kVoiceRowY
+      t.rows["name" .. i] = NewIFText({ font = "gamefont_small", textw = 200, texth = 22, x = -270, y = y - 11,
+                                        halign = "left", valign = "vcenter", nocreatebackground = 1, string = "" })
+      local slider = NewHSlider({ x = 50, y = y, width = 200, height = 20,
+                                  texturebg = "slider_sound", texturefg = "slider_fg" })
+      slider.tag = "v" .. i
+      t.rows["slider" .. i] = slider
+      t.rows["pct" .. i] = NewIFText({ font = "gamefont_small", textw = 80, texth = 22, x = 185, y = y - 11,
+                                       halign = "left", valign = "vcenter", nocreatebackground = 1, string = "" })
+   end
+end
+
+local function voice_refresh(this)
+   local on = GCT_VoiceEnabled()
+   set_label(this, "toggle", "Voice chat: " .. (on and "On" or "Off"))
+   local open_mic = GCT_VoiceOpenMic and GCT_VoiceOpenMic()
+   local listening = GCT_VoiceListening and GCT_VoiceListening()
+   this.buttons.mic.hidden = not (on and GCT_VoiceOpenMic)
+   this.buttons.key.hidden = not (on and GCT_VoiceListenKey) or open_mic
+   set_label(this, "mic", "Microphone: " .. (open_mic and "Always on" or "Push to talk"))
+   set_label(this, "key", listening and "Talk key: press a key...  (click or Esc cancels)" or ("Talk key: " .. GCT_VoiceKey()))
+   local players = gct_voice_players()
+   this.voice_ids = {}
+   for i = 1, (this.rows and K.kVoiceRows or 0) do
+      local p = on and players[i]
+      local rows = this.rows
+      IFObj_fnSetVis(rows["name" .. i], p and true or false)
+      IFObj_fnSetVis(rows["slider" .. i], p and true or false)
+      IFObj_fnSetVis(rows["pct" .. i], p and true or false)
+      if p then
+         this.voice_ids["v" .. i] = p.id
+         local v = GCT_VoiceVolume(p.id)
+         IFText_fnSetUString(rows["name" .. i], U(p.name))
+         -- Green while they talk.
+         if GCT_VoiceTalking(p.id) then
+            IFObj_fnSetColor(rows["name" .. i], 120, 230, 120)
+         else
+            IFObj_fnSetColor(rows["name" .. i], 255, 255, 255)
+         end
+         IFText_fnSetUString(rows["pct" .. i], U((v <= 0) and "muted" or (v .. "%")))
+         local slider = rows["slider" .. i]
+         slider.thumbposn = v / 200
+         HSlider_MoveThumb(slider)
+         HSlider_fnSetAlpha(slider, (gMouseOverHorz == slider) and 1.0 or 0.5)
+      end
+   end
+   local first
+   if not on then
+      first = "Voice chat is off: nobody hears you, and you hear nobody."
+   elseif listening then
+      first = "Press the key (or mouse button 3, 4 or 5) to talk with."
+   elseif GCT_VoiceKeyClash and GCT_VoiceKeyClash() then
+      first = "The game uses " .. GCT_VoiceKey() .. " too: pick another talk key."
+   elseif open_mic then
+      first = "Your microphone is always on (Steam sends only when you speak)."
+   else
+      first = "Hold " .. GCT_VoiceKey() .. " to talk. In battles, players near you hear you."
+   end
+   set_line(this, 1, first)
+   set_line(this, 2, (on and table.getn(players) == 0) and "Other players show here once you are in a game." or "")
+   set_title(this, "Voice chat")
+   relayout(this, K.voice_layout)
+end
+
+-- Sets the volume of the player whose slider the mouse is on, from where
+-- it is on the slider (or a step left or right with the arrow keys).
+local function voice_slide(this, step)
+   local slider = gMouseOverHorz
+   local id = slider and this.voice_ids and this.voice_ids[slider.tag]
+   if not id then
+      return false
+   end
+   local v
+   if step then
+      v = GCT_VoiceVolume(id) + step
+   elseif slider.fHitX then
+      v = math.floor(slider.fHitX * 200 / 5 + 0.5) * 5 -- in steps of 5%
+   else
+      return false
+   end
+   GCT_VoiceSetVolume(id, math.max(0, math.min(200, v)))
+   voice_refresh(this)
+   return true
+end
+
+gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
+   fnBuild = voice_build_rows,
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, K.voice_layout)
+      if GCT_VoiceListenKey then
+         GCT_VoiceListenKey(false)
+      end
+      this.next_refresh = 0
+      voice_refresh(this)
+   end,
+   Update = function(this, fDt)
+      if gIFShellScreenTemplate_fnUpdate then
+         gIFShellScreenTemplate_fnUpdate(this, fDt)
+      end
+      this.next_refresh = (this.next_refresh or 0) - (fDt or 0)
+      if this.listening and not GCT_VoiceListening() then
+         this.next_refresh = 0 -- the new key is in: show it now
+      end
+      this.listening = GCT_VoiceListening and GCT_VoiceListening()
+      if this.next_refresh <= 0 then
+         this.next_refresh = 0.25 -- shows who is talking
+         voice_refresh(this)
+      end
+   end,
+   Input_GeneralLeft = function(this)
+      voice_slide(this, -5)
+   end,
+   Input_GeneralRight = function(this)
+      voice_slide(this, 5)
+   end,
+   Input_Accept = function(this)
+      if GCT_VoiceListening and GCT_VoiceListening() then
+         if this.CurButton == "key" and not gMouseOverHorz then
+            GCT_VoiceListenKey(false) -- clicking the button again cancels
+            voice_refresh(this)
+         end
+         return -- waiting for the talk key
+      end
+      -- Held down on a slider, this comes every frame: the thumb follows.
+      if voice_slide(this) then
+         return
+      end
+      if not accept_ok(this) then
+         return
+      end
+      if this.CurButton == "toggle" then
+         GCT_VoiceSetEnabled(not GCT_VoiceEnabled())
+      elseif this.CurButton == "mic" then
+         GCT_VoiceSetOpenMic(not GCT_VoiceOpenMic())
+      elseif this.CurButton == "key" then
+         GCT_VoiceListenKey(true)
+      end
+      voice_refresh(this)
+   end,
+   Input_Back = function(this)
+      if GCT_VoiceListening and GCT_VoiceListening() then
+         GCT_VoiceListenKey(false) -- Esc only cancels the key
+         voice_refresh(this)
+         return
+      end
+      ScriptCB_PopScreen()
+   end,
+}, 0.33)
+
 gct_mp_online = make_screen("gct_mp_online", hub_layout, 0, {
    Enter = function(this, bFwd)
       enter_screen(this, bFwd, hub_layout)
@@ -902,11 +1296,17 @@ gct_mp_online = make_screen("gct_mp_online", hub_layout, 0, {
       set_label(this, "code", "Join with a code")
       set_label(this, "friend", "Join a friend")
       set_label(this, "host", "Host a game")
+      set_label(this, "voice", "Voice chat")
+      this.buttons.voice.hidden = not GCT_VoiceEnabled
       set_title(this, "Online Galactic Conquest")
       relayout(this, hub_layout)
    end,
    Input_Accept = function(this)
       if not accept_ok(this) then
+         return
+      end
+      if this.CurButton == "voice" then
+         push(gct_mp_voice)
          return
       end
       if GCT_NetIsHost() or room_host then
@@ -1079,12 +1479,20 @@ function gct_on_gc_message(from, m)
          for i = 1, math.min(table.getn(m.players), 16) do
             local p = m.players[i]
             if type(p) == "table" and type(p.id) == "string" then
+               local ping = (type(p.ping) == "number" and p.ping >= 0 and p.ping < 10000) and math.floor(p.ping) or nil
+               if p.id == GCT_NetSelf() and GCT_NetPing then
+                  ping = GCT_NetPing(from) -- this machine's own round trip to the host
+               end
                table.insert(players, { id = p.id, name = safe_text(p.name, 24),
-                                       side = (p.side == "host") and "host" or "other" })
+                                       side = (p.side == "host") and "host" or "other", ping = ping })
             end
          end
+         local function small(v, lo, hi)
+            return (type(v) == "number" and v >= lo and v <= hi) and math.floor(v) or nil
+         end
          gct_room = { mode = (m.mode == "versus") and "versus" or "coop", started = m.started and true or nil,
-                      players = players }
+                      players = players, max = small(m.max, 2, 16), timer = small(m.timer, 0, 10),
+                      afk = small(m.afk, 10, 3600) }
          room_note = ""
       end
       return
@@ -1537,6 +1945,9 @@ local function host_publish()
       gct_fm = s.fm and "1" or "0",
       gct_open = tostring(math.max(0, (s.players or 4) - table.getn(seats))),
    }
+   for k, v in pairs(lobby_info.values(playing)) do
+      values[k] = v
+   end
    for k, v in pairs(values) do
       if gct_published[k] ~= v and GCT_NetSetLobbyData(k, v) then
          gct_published[k] = v

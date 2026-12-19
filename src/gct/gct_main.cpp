@@ -19,6 +19,7 @@
 #include "lua_bridge.hpp"
 #include "gc_sync.hpp"
 #include "battle.hpp"
+#include "voice.hpp"
 #include "../net/net.hpp"
 #include "log.hpp"
 #include "version.hpp"
@@ -223,8 +224,10 @@ extern "C" __declspec(dllexport) BOOL __cdecl GCT_Init(uintptr_t exe_base, const
       net_configure(net);
       lua_bridge_init(gct_dir, ini_path);
       gc_sync_init(ini_path);
+      voice_init(ini_path);
       hooks_install(exe_base, ini_path);
       battle_init();
+      battle_start_teams_config(ini_path);
       net_trace_install();
    } else {
       log_line("Executable not recognized. Mod disabled; the game runs normally.");

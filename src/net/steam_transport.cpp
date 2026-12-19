@@ -19,6 +19,7 @@
 namespace steam {
 
 constexpr int kChannel = 17;                  // the mod's own P2P channel
+constexpr int k_EP2PSendUnreliable = 0;
 constexpr int k_EP2PSendReliable = 2;
 constexpr int k_ELobbyTypeFriendsOnly = 1;
 constexpr int k_ELobbyTypePublic = 2;
@@ -102,6 +103,15 @@ using AddDistanceFilter_t = void(__cdecl*)(intptr_t, int distance);
 using AddResultCountFilter_t = void(__cdecl*)(intptr_t, int max);
 using GetLobbyByIndex_t = uint64_t(__cdecl*)(intptr_t, int index);
 using GetLobbyMemberLimit_t = int(__cdecl*)(intptr_t, uint64_t lobby);
+// ISteamUser019 voice (SDK 1.39; the "deprecated" arguments are passed as 0).
+using StartVoice_t = void(__cdecl*)(intptr_t);
+using StopVoice_t = void(__cdecl*)(intptr_t);
+using GetAvailableVoice_t = int(__cdecl*)(intptr_t, uint32_t* compressed, uint32_t* uncompressed_dep, uint32_t rate_dep);
+using GetVoice_t = int(__cdecl*)(intptr_t, bool want_compressed, void* dest, uint32_t cap, uint32_t* written,
+                                 bool want_uncompressed_dep, void* udest_dep, uint32_t ucap_dep, uint32_t* uwritten_dep,
+                                 uint32_t rate_dep);
+using DecompressVoice_t = int(__cdecl*)(intptr_t, const void* data, uint32_t size, void* dest, uint32_t cap,
+                                        uint32_t* written, uint32_t rate);
 
 struct Api {
    bool loaded = false;
@@ -138,6 +148,13 @@ struct Api {
    AddResultCountFilter_t AddResultCountFilter;
    GetLobbyByIndex_t GetLobbyByIndex;
    GetLobbyMemberLimit_t GetLobbyMemberLimit;
+   // Voice (optional: without them voice chat is off).
+   bool voice = false;
+   StartVoice_t StartVoiceRecording;
+   StopVoice_t StopVoiceRecording;
+   GetAvailableVoice_t GetAvailableVoice;
+   GetVoice_t GetVoice;
+   DecompressVoice_t DecompressVoice;
 };
 
 static Api g_api;
@@ -209,6 +226,12 @@ static bool load()
               get(dll, "SteamAPI_ISteamMatchmaking_GetLobbyByIndex", a.GetLobbyByIndex) &&
               get(dll, "SteamAPI_ISteamMatchmaking_GetLobbyMemberLimit", a.GetLobbyMemberLimit);
    if (!a.search) log_line("Steam: lobby search functions not found; finding games is off");
+   a.voice = get(dll, "SteamAPI_ISteamUser_StartVoiceRecording", a.StartVoiceRecording) &&
+             get(dll, "SteamAPI_ISteamUser_StopVoiceRecording", a.StopVoiceRecording) &&
+             get(dll, "SteamAPI_ISteamUser_GetAvailableVoice", a.GetAvailableVoice) &&
+             get(dll, "SteamAPI_ISteamUser_GetVoice", a.GetVoice) &&
+             get(dll, "SteamAPI_ISteamUser_DecompressVoice", a.DecompressVoice);
+   if (!a.voice) log_line("Steam: voice functions not found; voice chat is off");
 
    const intptr_t client = (intptr_t)SteamClient();
    const int user = GetHSteamUser(), pipe = GetHSteamPipe();
@@ -416,10 +439,13 @@ void SteamTransport::leave_lobby()
    pending_.clear();
 }
 
-bool SteamTransport::send(PeerId peer, const uint8_t* data, size_t size, bool)
+bool SteamTransport::send(PeerId peer, const uint8_t* data, size_t size, bool reliable)
 {
    if (!g_api.loaded || !peers_.count(peer) || size > wire::kMaxMessage) return false;
-   return g_api.SendP2PPacket(g_api.net, peer, data, (uint32_t)size, steam::k_EP2PSendReliable, steam::kChannel);
+   // Unreliable packets (voice) are limited to 1200 bytes by Steam.
+   if (!reliable && size > 1200) return false;
+   return g_api.SendP2PPacket(g_api.net, peer, data, (uint32_t)size,
+                              reliable ? steam::k_EP2PSendReliable : steam::k_EP2PSendUnreliable, steam::kChannel);
 }
 
 void SteamTransport::kick(PeerId peer, const char* why)
@@ -571,10 +597,48 @@ void SteamTransport::poll(std::vector<TransportEvent>& out)
    if (state_ == State::Hosting || state_ == State::Joined) {
       const uint64_t t = now_us();
       if (t >= next_sync_us_) {
-         next_sync_us_ = t + 500 * 1000; // twice a second
+         // Every 2 s: who is in the lobby, and whether a connection broke.
+         // (Twice a second made a small hitch that often.)
+         next_sync_us_ = t + 2000 * 1000;
          sync_members(out);
          if (state_ != State::Idle) check_sessions(out);
       }
       if (state_ != State::Idle) read_packets(out);
    }
+}
+
+// ---- Voice --------------------------------------------------------------------
+
+bool steam_voice_ready()
+{
+   return g_api.loaded && g_api.voice;
+}
+
+void steam_voice_record(bool on)
+{
+   if (!steam_voice_ready()) return;
+   if (on) {
+      g_api.StartVoiceRecording(g_api.user);
+   } else {
+      g_api.StopVoiceRecording(g_api.user);
+   }
+}
+
+size_t steam_voice_take(uint8_t* out, size_t cap)
+{
+   if (!steam_voice_ready()) return 0;
+   uint32_t available = 0;
+   if (g_api.GetAvailableVoice(g_api.user, &available, nullptr, 0) != 0 || available == 0) return 0;
+   uint32_t written = 0;
+   if (g_api.GetVoice(g_api.user, true, out, (uint32_t)cap, &written, false, nullptr, 0, nullptr, 0) != 0) return 0;
+   return written <= cap ? written : 0;
+}
+
+size_t steam_voice_decode(const uint8_t* data, size_t size, int16_t* out, size_t cap_samples, uint32_t rate)
+{
+   if (!steam_voice_ready() || size == 0) return 0;
+   uint32_t written = 0;
+   const uint32_t cap = (uint32_t)(cap_samples * sizeof(int16_t));
+   if (g_api.DecompressVoice(g_api.user, data, (uint32_t)size, out, cap, &written, rate) != 0) return 0;
+   return written <= cap ? written / sizeof(int16_t) : 0;
 }

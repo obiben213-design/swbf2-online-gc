@@ -37,6 +37,8 @@ bool net_is_host();
 
 // Main thread, once per frame.
 void net_update();
+// How long the last net_update's Steam (or local) poll took, in ms.
+double net_last_poll_ms();
 
 bool net_send_text(PeerId peer, const std::string& text);
 
@@ -69,6 +71,16 @@ void net_set_control_handler(ControlHandler handler);
 // at most 20 characters).
 PeerId net_self_id();
 std::string net_display_name(PeerId peer);
+// ---- Voice ---------------------------------------------------------------------
+// This machine's compressed voice (at most wire::kMaxVoice bytes), to the
+// host, or from the host to every player. Unreliable.
+void net_send_voice(const uint8_t* data, size_t size);
+// Called with each piece of someone else's voice and who is talking.
+using VoiceHandler = void (*)(PeerId speaker, const uint8_t* data, size_t size);
+void net_set_voice_handler(VoiceHandler handler);
+
+// The last round trip to a joined peer in milliseconds, or -1 (not measured).
+int net_ping_ms(PeerId peer);
 // The next game hosted: Steam lobby type (2 public, 1 friends only) and the
 // player limit (host included, 2..16).
 void net_set_host_options(int lobby_type, int max_players);

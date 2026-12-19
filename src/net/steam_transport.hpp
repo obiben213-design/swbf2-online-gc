@@ -85,3 +85,12 @@ private:
    std::vector<TransportEvent> pending_;
    bool logged_stranger_ = false;
 };
+
+// ---- Voice (Steam's own recording and compression) ------------------------------
+// The microphone is the one set in Steam's voice settings. All main thread.
+bool steam_voice_ready();
+void steam_voice_record(bool on);
+// This machine's compressed voice since the last call (0 bytes if none).
+size_t steam_voice_take(uint8_t* out, size_t cap);
+// Someone's compressed voice as 16-bit mono samples at `rate`. Returns samples.
+size_t steam_voice_decode(const uint8_t* data, size_t size, int16_t* out, size_t cap_samples, uint32_t rate);

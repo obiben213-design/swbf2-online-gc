@@ -53,6 +53,13 @@ struct Peer {
    Bucket msgs{kMsgBurst, kMsgPerSec};
    Bucket bytes{kByteBurst, kBytesPerSec};
    uint32_t next_ping_id = 1;
+   int rtt_ms = -1;           // the last round trip measured (waiting room)
+   uint32_t voice_out = 0;    // voice has its own numbering: it is sent unreliably,
+   uint32_t voice_in = 0;     // so it must not move the sequence of everything else
+   // Voice is a few kilobytes a second; more than this is dropped, so a
+   // broken or hostile player cannot flood the others through the host.
+   Bucket voice_bytes{32.0 * 1024, 16.0 * 1024};
+   uint64_t last_ping_us = 0; // when the last ping went out
    uint32_t test_expected = 1;
    uint32_t test_count = 0;
    bool test_out_of_order = false;
@@ -113,6 +120,39 @@ Peer* find_peer(PeerId id)
    return it == g_peers.end() ? nullptr : &it->second;
 }
 
+VoiceHandler g_voice_handler = nullptr;
+
+void send_voice_to_all(PeerId speaker, const uint8_t* data, size_t size, PeerId except)
+{
+   if (!g_transport || size == 0 || size > wire::kMaxVoice) return;
+   for (auto& entry : g_peers) {
+      Peer& q = entry.second;
+      if (!q.hello_done || q.kicked || entry.first == except) continue;
+      const std::vector<uint8_t> bytes = wire::make_voice(++q.voice_out, g_session, speaker, data, size);
+      g_transport->send(entry.first, bytes.data(), bytes.size(), false); // unreliable: late voice is useless
+   }
+}
+
+// Voice: a player's goes to the host, who plays it and passes it on to the
+// other players, saying who is talking. Who is talking always comes from the
+// connection (a player's) or from the host.
+void handle_voice(PeerId id, Peer& p, const wire::Message& m)
+{
+   if (!p.hello_done) return;
+   if (m.header.seq <= p.voice_in) return; // late: a newer piece already came
+   p.voice_in = m.header.seq;
+   if (!p.voice_bytes.take((double)m.voice.size())) return;
+   const uint8_t* data = (const uint8_t*)m.voice.data();
+   if (g_transport->is_host()) {
+      if (m.voice_speaker != 0) return; // a player says nothing about who is talking
+      if (g_voice_handler) g_voice_handler(id, data, m.voice.size());
+      send_voice_to_all(id, data, m.voice.size(), id);
+   } else {
+      if (m.voice_speaker == 0 || m.voice_speaker == net_self_id()) return;
+      if (g_voice_handler) g_voice_handler((PeerId)m.voice_speaker, data, m.voice.size());
+   }
+}
+
 void handle_message(PeerId id, Peer& p, const std::vector<uint8_t>& data)
 {
    if (p.kicked) return;
@@ -133,6 +173,10 @@ void handle_message(PeerId id, Peer& p, const std::vector<uint8_t>& data)
    if (m.header.session != g_session) {
       log_line("Net: dropped %s from peer %llu: wrong session", wire::type_name(m.header.type),
                (unsigned long long)id);
+      return;
+   }
+   if (m.header.type == (uint8_t)wire::Type::Voice) {
+      handle_voice(id, p, m);
       return;
    }
    if (m.header.seq <= p.in_seq) {
@@ -161,8 +205,9 @@ void handle_message(PeerId id, Peer& p, const std::vector<uint8_t>& data)
       p.hello_done = true;
       log_line("Net: peer %llu joined (mod %s)", (unsigned long long)id, m.hello_mod_version.c_str());
       push_event(NetEvent::Kind::Joined, id, m.hello_mod_version);
-      // Measure the round trip once on join.
-      send_raw(id, wire::make_ping(++p.out_seq, g_session, p.next_ping_id++, now_us()));
+      // Measure the round trip on join, then every few seconds (net_update).
+      p.last_ping_us = now_us();
+      send_raw(id, wire::make_ping(++p.out_seq, g_session, p.next_ping_id++, p.last_ping_us));
       // A player who joins mid-campaign gets the galaxy right away.
       if (g_transport->is_host() && !g_host_snapshot.empty()) send_snapshot(id, p);
       break;
@@ -174,8 +219,11 @@ void handle_message(PeerId id, Peer& p, const std::vector<uint8_t>& data)
    case wire::Type::Pong: {
       const uint64_t t = now_us();
       if (m.ping_time_us > t) return; // a time from the future is not ours
-      log_line("Net: ping to peer %llu: %.2f ms round trip", (unsigned long long)id,
-               (double)(t - m.ping_time_us) / 1000.0);
+      const uint64_t rtt_us = t - m.ping_time_us;
+      if (rtt_us > 60000000ull) return; // over a minute: not a reply to one of ours
+      if (p.rtt_ms < 0)                 // logged once; later pings only update the number
+         log_line("Net: ping to peer %llu: %.2f ms round trip", (unsigned long long)id, (double)rtt_us / 1000.0);
+      p.rtt_ms = (int)(rtt_us / 1000);
       break;
    }
 
@@ -314,12 +362,21 @@ bool net_is_host()
    return g_transport && g_transport->is_host();
 }
 
+static double g_poll_ms = 0; // the last transport poll, for the frame timing log
+
+double net_last_poll_ms()
+{
+   return g_poll_ms;
+}
+
 void net_update()
 {
    if (!g_transport) return;
 
    std::vector<TransportEvent> events;
+   const uint64_t poll_start = now_us();
    g_transport->poll(events);
+   g_poll_ms = (double)(now_us() - poll_start) / 1000.0;
 
    for (TransportEvent& e : events) {
       switch (e.kind) {
@@ -343,6 +400,35 @@ void net_update()
       }
       }
    }
+
+   // The ping shown in the waiting room: measured again every 5 seconds.
+   constexpr uint64_t kPingEveryUs = 5000000;
+   const uint64_t t = now_us();
+   for (auto& entry : g_peers) {
+      Peer& p = entry.second;
+      if (!p.hello_done || p.kicked || t - p.last_ping_us < kPingEveryUs) continue;
+      p.last_ping_us = t;
+      send_raw(entry.first, wire::make_ping(++p.out_seq, g_session, p.next_ping_id++, t));
+   }
+}
+
+void net_send_voice(const uint8_t* data, size_t size)
+{
+   if (!g_transport) return;
+   // The host's own voice goes out saying it is the host's; a player's goes
+   // to the host with no name on it.
+   send_voice_to_all(g_transport->is_host() ? net_self_id() : 0, data, size, 0);
+}
+
+void net_set_voice_handler(VoiceHandler handler)
+{
+   g_voice_handler = handler;
+}
+
+int net_ping_ms(PeerId peer)
+{
+   Peer* p = find_peer(peer);
+   return (p && p->hello_done) ? p->rtt_ms : -1;
 }
 
 bool net_send_text(PeerId id, const std::string& text)

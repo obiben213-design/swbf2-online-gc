@@ -14,6 +14,7 @@
 #include "game_addrs.hpp"
 #include "lua_api.hpp"
 #include "gc_sync.hpp"
+#include "voice.hpp"
 #include "battle.hpp"
 #include "log.hpp"
 #include "version.hpp"
@@ -24,6 +25,7 @@
 static char g_scripts_dir[MAX_PATH] = {};
 static char g_last_game_path[MAX_PATH] = {}; // gct\\last_game.ini
 static bool g_lua_error_test = false; // [Debug] LuaErrorTest=1 in gct.ini
+static bool g_mission_lua = true;      // [Debug] MissionLua=0 in gct.ini: battles run without mission.lua (a test)
 
 static unsigned g_env_count = 0;
 static bool g_scripts_pending = false;
@@ -33,6 +35,8 @@ void lua_bridge_init(const char* gct_dir, const char* ini_path)
    sprintf_s(g_scripts_dir, "%sscripts\\", gct_dir);
    sprintf_s(g_last_game_path, "%slast_game.ini", gct_dir);
    g_lua_error_test = GetPrivateProfileIntA("Debug", "LuaErrorTest", 0, ini_path) != 0;
+   g_mission_lua = GetPrivateProfileIntA("Debug", "MissionLua", 1, ini_path) != 0;
+   if (!g_mission_lua) log_line("Debug: MissionLua=0 in gct.ini; battles run without mission.lua");
 }
 
 // ---- Functions Lua can call --------------------------------------------------
@@ -126,7 +130,8 @@ static int __cdecl GCT_NetLobbyResults(lua_State* L)
 {
    static const std::vector<std::string> keys = {"gct_protocol", "gct_version", "gct_mode", "gct_era",
                                                  "gct_name",     "gct_state",   "gct_listed", "gct_fm",
-                                                 "gct_code",     "gct_open",    "gct_from"};
+                                                 "gct_code",     "gct_open",    "gct_from",
+                                                 "gct_turn",     "gct_sides",   "gct_win",    "gct_diff"};
    std::vector<LobbyInfo> found;
    const int n = net_lobby_results(found, keys);
    if (n < 0) {
@@ -437,6 +442,7 @@ void lua_bridge_on_new_state(lua_State* L)
    lua::set_global_function(L, "GCT_Clock", GCT_Clock);
    gc_sync_register(L);
    battle_register(L);
+   voice_register(L);
    net_trace_register(L);
 
    g_registered_state = L;
@@ -535,11 +541,34 @@ static void ensure_registered(lua_State* L)
    lua_bridge_on_new_state(L);
 }
 
+// The galaxy screen is defined: the menus' start-up script got that far.
+static bool galaxy_screen_defined(lua_State* L)
+{
+   const int top = lua::gettop(L);
+   lua::pushstring(L, "ifs_freeform_main");
+   lua::gettable(L, addr::LUA_GLOBALSINDEX);
+   const bool found = lua::type(L, -1) == addr::LUA_TTABLE;
+   lua::settop(L, top);
+   return found;
+}
+
 void lua_bridge_run_shell_early(lua_State* L)
 {
    if (!L) return;
    ensure_registered(L);
    if (*game_ptr<const unsigned*>(addr::GameState_mCurrentStateHash) != addr::kStateHashShell) return;
+   // A read of the saved galaxy before the galaxy screen exists comes from
+   // the menus' own start-up (another mod reading its settings, back from a
+   // multiplayer match). Running shell.lua in the middle of that start-up
+   // stopped it and left a black screen; shell.lua runs after it instead.
+   if (g_scripts_pending && !galaxy_screen_defined(L)) {
+      static bool noted = false;
+      if (!noted) {
+         noted = true;
+         log_line("Galactic Conquest load during the menus' start-up (not the galaxy opening); scripts run after it");
+      }
+      return;
+   }
    if (g_scripts_pending) {
       g_scripts_pending = false;
       log_line("Galaxy opening: running shell.lua before it does");
@@ -566,6 +595,7 @@ void lua_bridge_on_frame(unsigned state_hash, lua_State* L)
       run_script_file(L, "online.lua"); // the online menus (Phase 7)
       run_script_file(L, "chat.lua");   // chat (waiting room, galaxy)
    } else if (state_hash == addr::kStateHashMission) {
+      if (!g_mission_lua) return;
       run_script_file(L, "mission.lua");
    } else {
       return;
