@@ -7,11 +7,21 @@
 // them itself.
 //
 // In a battle each speaker's volume follows the distance between their
-// soldier and this machine's: full volume up to FullVolume metres, fading out
-// to nothing at Range. A player with no soldier right now (dead, picking a
-// class) is placed where their soldier last was; before anyone has spawned,
-// everyone is heard at full volume. On the galaxy and in the waiting room
-// everyone is heard at full volume.
+// soldier and this machine's, the way Vivox's positional voice does it:
+// full volume up to FullVolume metres (its "conversational distance"), then
+// fading in inverse proportion to the distance (its default model, quick at
+// first and slower further out), gone at Range. Fade=1 picks the older
+// "clear" fade instead (loud most of the way, dropping near Range). Voices
+// are also placed left or right, by where the speaker's soldier is from the
+// way this machine's soldier faces. A player with no soldier right now
+// (dead, picking a class) is placed where their soldier last was; before
+// anyone has spawned, everyone is heard at full volume, in the middle. On
+// the galaxy and in the waiting room everyone is heard at full volume.
+//
+// Each piece of voice starts with one byte: the speaker's own mic boost
+// (MicBoost / 5), which the listeners apply. Steam's recording has no
+// gain setting the mod can change, so a quiet speaker turns themselves up
+// this way.
 //
 // gct.ini, [Voice]:
 //   Enabled=1      0 turns voice chat off on this machine
@@ -21,8 +31,12 @@
 //                  button 4 (target lock).
 //   OpenMic=0      1: always on (Steam only sends when you speak)
 //   FullVolume=10  metres at full volume
-//   Range=60       metres where a voice fades out completely
-//   Volume=100     everyone's volume in percent (up to 200)
+//   Range=100      metres where a voice is gone
+//   Fade=0         0: realistic (Vivox's inverse by distance), 1: clear
+//   Rolloff=100    how strongly the realistic fade drops, in percent
+//   Volume=100     everyone's volume in percent (up to 400)
+//   MicBoost=100   your own voice's level for everyone else (50 to 400)
+//   SwapLeftRight=0  1 if voices come from the wrong side
 //   TeamOnly=0     1: in battles, only your own team hears you near them
 //                  (the other side hears nothing)
 //
@@ -61,8 +75,9 @@
 
 namespace {
 
-constexpr uint32_t kRate = 24000;               // samples per second, mono 16-bit
+constexpr uint32_t kRate = 24000;               // samples per second, 16-bit (decoded mono, played stereo)
 constexpr size_t kFrame = kRate / 50;           // 20 ms per mixed buffer
+constexpr int kDryFrames = 10;                  // 200 ms of nothing before a speaker needs a new prebuffer
 constexpr int kBuffers = 4;                     // 80 ms queued in waveOut
 constexpr size_t kRing = kRate * 2;             // 2 s of buffered voice per speaker
 constexpr size_t kPrebuffer = kRate * 6 / 100;  // 60 ms before a speaker starts playing
@@ -74,8 +89,12 @@ struct Speaker {
    int16_t ring[kRing];
    size_t read = 0, count = 0;
    bool playing = false;
+   int dry = 0;           // mixed buffers in a row with nothing to play (mixer)
    float gain = 1.0f;     // wanted (main thread)
    float applied = 1.0f;  // ramped towards gain per buffer (mixer)
+   float pan = 0.0f;      // -1 left .. 1 right, wanted (main thread)
+   float pan_applied = 0.0f;
+   int boost = 100;       // the speaker's own mic boost, percent (voice thread)
    DWORD heard = 0;       // last packet, GetTickCount
    // Where their soldier was last seen in this battle.
    bool spot_known = false;
@@ -88,8 +107,12 @@ struct Settings {
    int key = 88;
    bool open_mic = false;
    float full_volume = 10.0f;
-   float range = 60.0f;
-   float volume = 1.0f;
+   float range = 100.0f;
+   int fade = 0;          // 0 realistic, 1 clear
+   float rolloff = 1.0f;
+   float volume = 1.0f;   // Volume / 100
+   int mic_boost = 100;   // percent
+   bool swap_lr = false;
    bool team_only = false;
 };
 
@@ -104,13 +127,14 @@ HWAVEOUT g_out = nullptr;
 HANDLE g_out_event = nullptr;
 HANDLE g_worker = nullptr;
 WAVEHDR g_headers[kBuffers];
-int16_t g_buffers[kBuffers][kFrame];
+int16_t g_buffers[kBuffers][kFrame * 2]; // stereo: left, right
 
 // Between the main thread and the voice thread (under g_queue_lock).
 std::mutex g_queue_lock;
 struct Incoming {
    PeerId speaker;
-   std::string bytes;
+   int boost;          // the speaker's mic boost, percent
+   std::string bytes;  // Steam's compressed voice
 };
 std::vector<Incoming> g_incoming;            // main -> voice thread: to decode and play
 std::vector<std::string> g_outgoing;         // voice thread -> main: to send
@@ -129,37 +153,72 @@ bool g_said_ready = false;
 // This machine's soldier, as last seen.
 bool g_self_known = false;
 float g_self[3] = {};
+float g_self_axes[6] = {}; // this machine's soldier: right, up (all 0 if not read)
 int g_self_team = 0;
 bool g_was_battle = false;
 
 // ---- Mixer thread ----
 
+// Steam's voices come out quiet next to the game's sounds; every voice is
+// raised by this much, and a soft limit keeps loud ones from crackling.
+// Tuned in play: Volume=300 with a player at 180% on 0.9.56 (2.5 x 3 x 1.8)
+// is now the normal level, Volume=100 with every player at 100%.
+constexpr float kVoiceBoost = 13.5f;
+
+// Left and right levels for a pan (-1 left .. 1 right), equal loudness
+// across (constant power). Never fully to one side: a voice beside you is
+// still faintly in the other ear, as in a room.
+void pan_levels(float pan, float& left, float& right)
+{
+   const float p = pan * 0.8f;
+   const float a = (p + 1.0f) * 0.25f * 3.14159265f; // 0 .. pi/2
+   left = std::cos(a) * 1.41421356f;
+   right = std::sin(a) * 1.41421356f;
+}
+
 void mix_into(int16_t* out)
 {
-   int32_t acc[kFrame] = {};
+   float acc_l[kFrame] = {}, acc_r[kFrame] = {};
    {
       std::lock_guard<std::mutex> hold(g_lock);
       for (auto& entry : g_speakers) {
          Speaker& s = *entry.second;
-         if (!s.playing && s.count >= kPrebuffer) s.playing = true;
+         if (!s.playing && s.count >= kPrebuffer) {
+            s.playing = true;
+            s.dry = 0;
+         }
          if (!s.playing) continue;
          const size_t n = s.count < kFrame ? s.count : kFrame;
-         const float from = s.applied, to = s.gain * g_settings.volume;
+         if (n == 0) {
+            // A short gap (Steam sends nothing between words): keep going
+            // and play the next piece the moment it comes, instead of
+            // waiting for a whole new prebuffer each time.
+            if (++s.dry > kDryFrames) s.playing = false;
+            continue;
+         }
+         s.dry = 0;
+         const float to = s.gain * g_settings.volume * kVoiceBoost * (float)s.boost / 100.0f;
+         const float from = s.applied;
+         float from_l, from_r, to_l, to_r;
+         pan_levels(s.pan_applied, from_l, from_r);
+         pan_levels(s.pan, to_l, to_r);
          for (size_t i = 0; i < n; i++) {
-            const float g = from + (to - from) * (float)i / (float)kFrame;
-            acc[i] += (int32_t)((float)s.ring[s.read] * g);
+            const float t = (float)i / (float)kFrame;
+            const float g = from + (to - from) * t;
+            const float v = (float)s.ring[s.read] * g;
+            acc_l[i] += v * (from_l + (to_l - from_l) * t);
+            acc_r[i] += v * (from_r + (to_r - from_r) * t);
             s.read = (s.read + 1) % kRing;
          }
          s.count -= n;
          s.applied = to;
-         if (s.count == 0) s.playing = false; // ran dry: wait for a new prebuffer
+         s.pan_applied = s.pan;
       }
    }
    for (size_t i = 0; i < kFrame; i++) {
-      int32_t v = acc[i];
-      if (v > 32767) v = 32767;
-      if (v < -32768) v = -32768;
-      out[i] = (int16_t)v;
+      // Soft limit: unchanged when quiet, rounded off towards full scale.
+      out[2 * i] = (int16_t)(std::tanh(acc_l[i] / 32767.0f) * 32767.0f);
+      out[2 * i + 1] = (int16_t)(std::tanh(acc_r[i] / 32767.0f) * 32767.0f);
    }
 }
 
@@ -168,11 +227,11 @@ bool open_output()
    if (g_out) return true;
    WAVEFORMATEX f = {};
    f.wFormatTag = WAVE_FORMAT_PCM;
-   f.nChannels = 1;
+   f.nChannels = 2;
    f.nSamplesPerSec = kRate;
    f.wBitsPerSample = 16;
-   f.nBlockAlign = 2;
-   f.nAvgBytesPerSec = kRate * 2;
+   f.nBlockAlign = 4;
+   f.nAvgBytesPerSec = kRate * 4;
    if (!g_out_event) return false; // made at start-up (voice_init)
    if (waveOutOpen(&g_out, WAVE_MAPPER, &f, (DWORD_PTR)g_out_event, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
       g_out = nullptr;
@@ -209,14 +268,18 @@ std::map<PeerId, DWORD> g_heard; // last voice from each player, for "talking" (
 // Main thread: a piece of someone's voice goes to the voice thread.
 void on_voice(PeerId speaker, const uint8_t* data, size_t size)
 {
+   if (size < 2) return; // the boost byte and some voice
    g_heard[speaker] = GetTickCount();
    if (!g_settings.enabled || player_volume(speaker) == 0) return;
+   int boost = (int)data[0] * 5;
+   if (boost < 50) boost = 50;
+   if (boost > 400) boost = 400;
    std::lock_guard<std::mutex> hold(g_queue_lock);
-   if (g_incoming.size() < 128) g_incoming.push_back({speaker, std::string((const char*)data, size)});
+   if (g_incoming.size() < 128) g_incoming.push_back({speaker, boost, std::string((const char*)data + 1, size - 1)});
 }
 
 // Voice thread: decodes one piece into that speaker's buffer.
-void play_voice(PeerId speaker, const std::string& bytes)
+void play_voice(PeerId speaker, int boost, const std::string& bytes)
 {
    if (!open_output()) return;
    static int16_t pcm[kRate]; // up to 1 s per piece
@@ -233,6 +296,7 @@ void play_voice(PeerId speaker, const std::string& bytes)
       }
    }
    s->heard = GetTickCount();
+   s->boost = boost;
    for (size_t i = 0; i < n; i++) {
       if (s->count == kRing) { // too far behind: drop the oldest
          s->read = (s->read + 1) % kRing;
@@ -249,10 +313,37 @@ float distance_gain(const float a[3], const float b[3])
 {
    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
-   if (d <= g_settings.full_volume) return 1.0f;
-   if (d >= g_settings.range) return 0.0f;
-   const float t = (g_settings.range - d) / (g_settings.range - g_settings.full_volume);
-   return t * t; // a natural-sounding fade
+   const float full = g_settings.full_volume, range = g_settings.range;
+   if (d <= full) return 1.0f;
+   if (d >= range) return 0.0f;
+   if (g_settings.fade == 1) { // clear: loud most of the way, dropping near the edge
+      const float t = (range - d) / (range - full);
+      return t * (2.0f - t);
+   }
+   // Realistic (Vivox's inverse by distance): quick at first, slower further
+   // out, so far voices linger as quiet chatter. The last fifth of the range
+   // fades that rest to nothing instead of cutting it off.
+   const float g = full / (full + g_settings.rolloff * (d - full));
+   const float edge = (range - d) / (range * 0.2f);
+   return edge < 1.0f ? g * edge : g;
+}
+
+// Where a speaker is, left or right of this machine's soldier: -1 left, 1
+// right, 0 ahead or behind (or not known).
+float speaker_pan(const float spot[3], const float self[3], const float axes[6])
+{
+   const float* right = axes;
+   const float* up = axes + 3;
+   if (right[0] == 0.0f && right[1] == 0.0f && right[2] == 0.0f) return 0.0f;
+   float d[3] = {spot[0] - self[0], spot[1] - self[1], spot[2] - self[2]};
+   const float along_up = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
+   for (int i = 0; i < 3; i++) d[i] -= along_up * up[i]; // level: height does not pan
+   const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+   if (len < 1.0f) return 0.0f; // right on top of us
+   float pan = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / len;
+   if (pan > 1.0f) pan = 1.0f;
+   if (pan < -1.0f) pan = -1.0f;
+   return g_settings.swap_lr ? -pan : pan;
 }
 
 // Names as the game shows them, kept for 10 s. Asking Steam for a name
@@ -286,10 +377,17 @@ void update_gains(bool battle)
    if (battle) {
       float pos[3];
       int team = 0;
-      if (battle_player_spot(game_name(net_self_id()), pos, &team)) {
+      if (battle_player_spot(game_name(net_self_id()), pos, &team, g_self_axes)) {
          memcpy(g_self, pos, sizeof(pos));
          g_self_team = team;
          g_self_known = true;
+         static bool noted = false;
+         if (!noted) {
+            noted = true;
+            const bool facing = g_self_axes[0] != 0.0f || g_self_axes[1] != 0.0f || g_self_axes[2] != 0.0f;
+            log_line(facing ? "Voice: soldiers' facing found; voices are placed left and right in battles"
+                            : "Voice: which way soldiers face could not be read; voices stay in the middle");
+         }
       }
    }
    std::lock_guard<std::mutex> hold(g_lock);
@@ -302,6 +400,7 @@ void update_gains(bool battle)
          continue;
       }
       float gain = 1.0f;
+      float pan = 0.0f;
       if (battle) {
          float pos[3];
          int team = 0;
@@ -312,10 +411,12 @@ void update_gains(bool battle)
          }
          if (s.spot_known && g_self_known) {
             gain = distance_gain(s.spot, g_self);
+            pan = speaker_pan(s.spot, g_self, g_self_axes);
             if (g_settings.team_only && s.team != g_self_team) gain = 0.0f;
          }
       }
       s.gain = gain * (float)player_volume(it->first) / 100.0f;
+      s.pan = pan;
       ++it;
    }
 }
@@ -354,9 +455,13 @@ void update_recording()
    const size_t n = steam_voice_take(buf, sizeof(buf));
    if (!online || n == 0) return;
    std::lock_guard<std::mutex> hold(g_queue_lock);
-   for (size_t off = 0; off < n && g_outgoing.size() < 64; off += wire::kMaxVoice) {
-      const size_t part = (n - off) < wire::kMaxVoice ? (n - off) : wire::kMaxVoice;
-      g_outgoing.push_back(std::string((const char*)buf + off, part));
+   const char boost = (char)(g_settings.mic_boost / 5); // first byte of each piece
+   const size_t room = wire::kMaxVoice - 1;
+   for (size_t off = 0; off < n && g_outgoing.size() < 64; off += room) {
+      const size_t part = (n - off) < room ? (n - off) : room;
+      std::string piece(1, boost);
+      piece.append((const char*)buf + off, part);
+      g_outgoing.push_back(piece);
    }
 }
 
@@ -379,7 +484,7 @@ DWORD WINAPI voice_worker(void*)
          std::lock_guard<std::mutex> hold(g_queue_lock);
          todo.swap(g_incoming);
       }
-      for (const Incoming& in : todo) play_voice(in.speaker, in.bytes);
+      for (const Incoming& in : todo) play_voice(in.speaker, in.boost, in.bytes);
       todo.clear();
       if (g_out) {
          for (int b = 0; b < kBuffers; b++) {
@@ -564,6 +669,59 @@ int __cdecl GCT_VoiceSetOpenMic(lua_State* L)
    return 0;
 }
 
+// GCT_VoiceMaster(): everyone's volume in percent (Volume in gct.ini).
+int __cdecl GCT_VoiceMaster(lua_State* L)
+{
+   lua::pushnumber(L, (float)(int)(g_settings.volume * 100.0f + 0.5f));
+   return 1;
+}
+
+// GCT_VoiceSetMaster(percent): 0 to 400. Saved.
+int __cdecl GCT_VoiceSetMaster(lua_State* L)
+{
+   int v = (int)lua::tonumber(L, 1);
+   if (v < 0) v = 0;
+   if (v > 400) v = 400;
+   g_settings.volume = (float)v / 100.0f;
+   WritePrivateProfileStringA("Voice", "Volume", std::to_string(v).c_str(), g_ini);
+   return 0;
+}
+
+// GCT_VoiceMicBoost(): this machine's mic boost in percent.
+int __cdecl GCT_VoiceMicBoost(lua_State* L)
+{
+   lua::pushnumber(L, (float)g_settings.mic_boost);
+   return 1;
+}
+
+// GCT_VoiceSetMicBoost(percent): 50 to 400, how loud everyone else hears
+// this machine. Saved.
+int __cdecl GCT_VoiceSetMicBoost(lua_State* L)
+{
+   int v = (int)lua::tonumber(L, 1);
+   if (v < 50) v = 50;
+   if (v > 400) v = 400;
+   g_settings.mic_boost = v;
+   WritePrivateProfileStringA("Voice", "MicBoost", std::to_string(v).c_str(), g_ini);
+   return 0;
+}
+
+// GCT_VoiceFade(): "realistic" or "clear".
+int __cdecl GCT_VoiceFade(lua_State* L)
+{
+   lua::pushstring(L, g_settings.fade == 1 ? "clear" : "realistic");
+   return 1;
+}
+
+// GCT_VoiceSetFade(name): "realistic" or "clear". Saved.
+int __cdecl GCT_VoiceSetFade(lua_State* L)
+{
+   const char* name = lua::tostring(L, 1);
+   g_settings.fade = (name && strcmp(name, "clear") == 0) ? 1 : 0;
+   WritePrivateProfileStringA("Voice", "Fade", g_settings.fade ? "1" : "0", g_ini);
+   return 0;
+}
+
 // GCT_VoiceKey(): the talk key's name, for the screen.
 int __cdecl GCT_VoiceKey(lua_State* L)
 {
@@ -594,6 +752,12 @@ void voice_register(lua_State* L)
    lua::set_global_function(L, "GCT_VoiceKeyClash", GCT_VoiceKeyClash);
    lua::set_global_function(L, "GCT_VoiceOpenMic", GCT_VoiceOpenMic);
    lua::set_global_function(L, "GCT_VoiceSetOpenMic", GCT_VoiceSetOpenMic);
+   lua::set_global_function(L, "GCT_VoiceMaster", GCT_VoiceMaster);
+   lua::set_global_function(L, "GCT_VoiceSetMaster", GCT_VoiceSetMaster);
+   lua::set_global_function(L, "GCT_VoiceMicBoost", GCT_VoiceMicBoost);
+   lua::set_global_function(L, "GCT_VoiceSetMicBoost", GCT_VoiceSetMicBoost);
+   lua::set_global_function(L, "GCT_VoiceFade", GCT_VoiceFade);
+   lua::set_global_function(L, "GCT_VoiceSetFade", GCT_VoiceSetFade);
 }
 
 void voice_init(const char* ini_path)
@@ -605,12 +769,21 @@ void voice_init(const char* ini_path)
    if (s.key <= 0 || s.key > 254) s.key = 88;
    s.open_mic = GetPrivateProfileIntA("Voice", "OpenMic", 0, ini_path) != 0;
    s.full_volume = (float)GetPrivateProfileIntA("Voice", "FullVolume", 10, ini_path);
-   s.range = (float)GetPrivateProfileIntA("Voice", "Range", 60, ini_path);
+   s.range = (float)GetPrivateProfileIntA("Voice", "Range", 100, ini_path);
+   s.fade = GetPrivateProfileIntA("Voice", "Fade", 0, ini_path) == 1 ? 1 : 0;
+   int rolloff = (int)GetPrivateProfileIntA("Voice", "Rolloff", 100, ini_path);
+   if (rolloff < 10) rolloff = 10;
+   if (rolloff > 1000) rolloff = 1000;
+   s.rolloff = (float)rolloff / 100.0f;
+   s.mic_boost = (int)GetPrivateProfileIntA("Voice", "MicBoost", 100, ini_path);
+   if (s.mic_boost < 50) s.mic_boost = 50;
+   if (s.mic_boost > 400) s.mic_boost = 400;
+   s.swap_lr = GetPrivateProfileIntA("Voice", "SwapLeftRight", 0, ini_path) != 0;
    if (s.full_volume < 0) s.full_volume = 0;
    if (s.range <= s.full_volume + 1) s.range = s.full_volume + 1;
    int volume = (int)GetPrivateProfileIntA("Voice", "Volume", 100, ini_path);
    if (volume < 0) volume = 0;
-   if (volume > 200) volume = 200;
+   if (volume > 400) volume = 400;
    s.volume = (float)volume / 100.0f;
    s.team_only = GetPrivateProfileIntA("Voice", "TeamOnly", 0, ini_path) != 0;
    net_set_voice_handler(on_voice);

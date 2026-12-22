@@ -34,6 +34,7 @@
 #include "battle.hpp"
 #include "battle_fixes.hpp"
 #include "voice.hpp"
+#include "net_objects.hpp"
 #include "lua_api.hpp"
 #include "../net/net.hpp"
 
@@ -274,6 +275,8 @@ static void on_frame()
    const double t1 = seconds_now();
 
    const unsigned state = *game_ptr<const unsigned*>(addr::GameState_mCurrentStateHash);
+   battle_fixes_frame();
+   net_objects_frame();
    voice_frame(state == addr::kStateHashMission);
    g_timing_battle = state == addr::kStateHashMission;
    const double t2 = seconds_now();
@@ -394,8 +397,8 @@ static LuaHook g_lua_hooks[] = {
    {"ScriptCB_GetLastBattleVictory", addr::ScriptCB_GetLastBattleVictory, "battle result read", lua_wrapper<1>, nullptr, nullptr},
    {"ScriptCB_SaveMetagameState", addr::ScriptCB_SaveMetagameState, "Galactic Conquest save", lua_wrapper<2>, nullptr, gc_sync_on_save_metagame},
    {"ScriptCB_LoadMetagameState", addr::ScriptCB_LoadMetagameState, "Galactic Conquest load", lua_wrapper<3>, nullptr, lua_bridge_run_shell_early},
-   {"ScriptCB_BeginLobby", addr::ScriptCB_BeginLobby, "host multiplayer game", lua_wrapper<4>, nullptr, nullptr},
-   {"ScriptCB_LaunchLobby", addr::ScriptCB_LaunchLobby, "host starts match", lua_wrapper<5>, nullptr, nullptr},
+   {"ScriptCB_BeginLobby", addr::ScriptCB_BeginLobby, "multiplayer lobby, hosting or joining", lua_wrapper<4>, nullptr, nullptr},
+   {"ScriptCB_LaunchLobby", addr::ScriptCB_LaunchLobby, "multiplayer match starts", lua_wrapper<5>, nullptr, nullptr},
 };
 
 // Reads the save without changing it (the game's load only copies the

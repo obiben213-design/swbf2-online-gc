@@ -55,6 +55,7 @@ add_library(gct SHARED
    src/gct/battle_fixes.cpp
    src/gct/voice.cpp
    src/gct/net_trace.cpp
+   src/gct/net_objects.cpp
    src/gc/value.cpp
    src/net/wire.cpp
    src/net/local_transport.cpp

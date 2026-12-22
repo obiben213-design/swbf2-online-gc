@@ -725,20 +725,37 @@ static bool spot_check()
 }
 
 // Reads a soldier's position; a soldier going away while read is caught.
-static bool read_position(const uint8_t* unit, float pos[3])
+// The soldier's position, and, when axes is given, its right and up
+// directions. The position is the last row of the soldier's 4x4 matrix
+// (right, up, forward, position, 16 bytes each). The directions are only
+// used when they look like one (unit length, at right angles).
+static bool read_position(const uint8_t* unit, float pos[3], float* axes = nullptr)
 {
    __try {
       const float* p = reinterpret_cast<const float*>(unit - kSoldierControllable + kSoldierPosition);
       pos[0] = p[0];
       pos[1] = p[1];
       pos[2] = p[2];
-      return pos[0] == pos[0] && pos[1] == pos[1] && pos[2] == pos[2]; // not NaN
+      if (!(pos[0] == pos[0] && pos[1] == pos[1] && pos[2] == pos[2])) return false; // NaN
+      if (axes) {
+         const float* r = p - 12; // right
+         const float* u = p - 8;  // up
+         const float rr = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+         const float uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+         const float ru = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
+         const bool ok = rr > 0.9f && rr < 1.1f && uu > 0.9f && uu < 1.1f && ru > -0.1f && ru < 0.1f;
+         for (int i = 0; i < 3; i++) {
+            axes[i] = ok ? r[i] : 0.0f;
+            axes[3 + i] = ok ? u[i] : 0.0f;
+         }
+      }
+      return true;
    } __except (1) {
       return false;
    }
 }
 
-bool battle_player_spot(const char* name, float pos[3], int* team)
+bool battle_player_spot(const char* name, float pos[3], int* team, float* axes)
 {
    if (!name || !name[0] || !spot_check()) return false;
    int index = -1;
@@ -759,7 +776,7 @@ bool battle_player_spot(const char* name, float pos[3], int* team)
    if (team) memcpy(team, c + kCharacterTeam, 4);
    const uint8_t* unit = nullptr;
    memcpy(&unit, c + kCharacterUnit, sizeof(unit));
-   return unit && read_position(unit, pos); // no unit: dead or not spawned yet
+   return unit && read_position(unit, pos, axes); // no unit: dead or not spawned yet
 }
 
 bool battle_side_select_found()

@@ -47,6 +47,7 @@
 #include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <vector>
 #include <detours.h>
 
 #include "game_addrs.hpp"
@@ -87,6 +88,17 @@ static uintptr_t g_late_resume = 0;       // where ReceiveClient goes on after i
 static uintptr_t g_late_stock = 0;        // the stock code right after the replaced instruction
 static void __cdecl late_update_recover(uint8_t* frame);
 static int __cdecl late_update_use();
+
+// The game's own "this machine hosts the battle" (0x00429280 reads these
+// two). Found once at start-up; until then (or if not found) every machine
+// counts as the host, which keeps the player-only fixes off.
+static const uint8_t* g_native_host = nullptr; // bool
+static const int32_t* g_host_index = nullptr;  // >= 0 when hosting
+static bool game_is_host()
+{
+   if (!g_native_host || !g_host_index) return true;
+   return *g_native_host != 0 || *g_host_index >= 0;
+}
 
 // In place of ReceiveClient's "keep only the newest update" code.
 static __declspec(naked) void late_update_stub()
@@ -139,13 +151,48 @@ bool fix_on(const char* ini_path, const char* key)
    return GetPrivateProfileIntA("Fixes", key, 1, ini_path) != 0;
 }
 
-bool write_code(void* where, const void* bytes, size_t n)
+// Which machines a fix is for, as in Alpha5k's FC-Plugins: some only make
+// sense on the machine hosting the battle (it decides for everyone), some
+// only on a player's. Applied on the wrong one they read the network
+// differently from the other side: 0.9.56 to 0.9.59 crashed joining a
+// public server, at the next map (0x005BD02D, 0x005BD046).
+enum class Role { Both, Host, Player };
+Role g_role = Role::Both; // the role of the fix being installed
+
+// Every byte change a fix makes, with what was there, so it can be put
+// back while this machine has the other role.
+struct CodePatch {
+   uint8_t* at;
+   uint8_t original[16];
+   uint8_t fixed[16];
+   size_t n;
+   Role role;
+};
+std::vector<CodePatch> g_patches;
+
+bool raw_write(void* where, const void* bytes, size_t n)
 {
    DWORD old = 0;
    if (!VirtualProtect(where, n, PAGE_EXECUTE_READWRITE, &old)) return false;
    memcpy(where, bytes, n);
    VirtualProtect(where, n, old, &old);
    FlushInstructionCache(GetCurrentProcess(), where, n);
+   return true;
+}
+
+bool write_code(void* where, const void* bytes, size_t n)
+{
+   CodePatch p = {};
+   const bool kept = n <= sizeof(p.original);
+   if (kept) {
+      p.at = (uint8_t*)where;
+      p.n = n;
+      p.role = g_role;
+      memcpy(p.original, where, n);
+      memcpy(p.fixed, bytes, n);
+   }
+   if (!raw_write(where, bytes, n)) return false;
+   if (kept) g_patches.push_back(p);
    return true;
 }
 
@@ -498,6 +545,9 @@ int __cdecl door_query(const float* center, float radius, uint8_t** objects, int
                        int collision_type)
 {
    const int count = g_object_query(center, radius, objects, capacity, excluded, collision_type);
+   // Players' machines only, as in Alpha5k's fix: the host's doors decide
+   // for everyone and stay the game's own.
+   if (game_is_host()) return count;
    int kept = 0;
    for (int i = 0; i < count; i++) {
       uint8_t* o = objects[i];
@@ -568,6 +618,7 @@ Fire_t g_fire = nullptr;
 // WeaponDispenser::Fire with the throw strength kept between 0 and 1.
 uint8_t* __fastcall dispenser_fire(uint8_t* dispenser, void*)
 {
+   if (!game_is_host()) return g_fire(dispenser); // the host's fix (it decides the throw)
    float strength = 0;
    memcpy(&strength, dispenser + 0x114, 4);
    const float clamped = std::isfinite(strength) ? std::min(1.0f, std::max(0.0f, strength)) : 0.0f;
@@ -691,9 +742,14 @@ void fix_late_updates()
 // with every queued one applied its own soldier's aim was pulled back to
 // older states: the mouse felt dull and slow on the host only (0.9.39). The
 // host keeps the stock "newest update only"; players get the fix.
+// Only on a player's machine in one of the mod's online battles (Alpha5k's
+// fix is for players, and agreed with a host that has it). A host also reads
+// its own updates through this code: there, after a map change, the old
+// map's updates it now used crashed the game (0x005BD046, a normal
+// multiplayer match going to its next map, 0.9.56).
 static int __cdecl late_update_use()
 {
-   return net_is_host() ? 0 : 1;
+   return (net_active() && !net_is_host() && !game_is_host()) ? 1 : 0;
 }
 
 static void __cdecl late_update_recover(uint8_t* frame)
@@ -725,25 +781,73 @@ static int __cdecl map_hang_net_enabled()
    return map_hang_net_enabled_impl();
 }
 
+static void find_game_host_flag()
+{
+   static const uint8_t kHostA[] = {0x00, 0x74, 0x03, 0xB0, 0x01, 0xC3, 0x83, 0x3D};
+   static const uint8_t kHostB[] = {0x00, 0x0F, 0x9D, 0xC0, 0xC3};
+   static const uint8_t kHostStart[] = {0x80, 0x3D};
+   if (starts_with(0x00429280, kHostStart, sizeof(kHostStart)) && starts_with(0x00429286, kHostA, sizeof(kHostA)) &&
+       starts_with(0x00429292, kHostB, sizeof(kHostB)) && read_u32(0x00429282) == abs_of(0x01E57A0D) &&
+       read_u32(0x0042928E) == abs_of(0x01E62F0C)) {
+      g_native_host = (const uint8_t*)abs_of(0x01E57A0D);
+      g_host_index = (const int32_t*)abs_of(0x01E62F0C);
+   } else {
+      log_line("Fix: the game's host check is not where expected; the players-only fixes stay off");
+   }
+}
+
 void battle_fixes_install(const char* ini_path)
 {
+   find_game_host_flag();
    // [Fixes] All=0 turns every one of them off at once.
    if (GetPrivateProfileIntA("Fixes", "All", 1, ini_path) == 0) {
       log_line("Fix: all of the battle fixes are off (All=0 in gct.ini)");
       return;
    }
+   // The roles are Alpha5k's (FC-Plugins README, "Client"/"Server").
+   g_role = Role::Both;
    if (fix_on(ini_path, "InactiveWindow")) fix_inactive_window();
+   if (fix_on(ini_path, "Bandwidth")) fix_bandwidth();
+   g_role = Role::Host;
    if (fix_on(ini_path, "HostRandomState")) fix_host_random_state();
    if (fix_on(ini_path, "NameBug")) fix_name_bug();
    if (fix_on(ini_path, "SpawnJump")) fix_spawn_jump();
    if (fix_on(ini_path, "MapHang")) fix_map_hang();
-   if (fix_on(ini_path, "Bandwidth")) fix_bandwidth();
-   if (fix_on(ini_path, "LateUpdates")) fix_late_updates();
    if (fix_on(ini_path, "NearbyPlayers")) fix_nearby_players();
    if (fix_on(ini_path, "UpdateSize")) fix_update_size();
-   if (fix_on(ini_path, "DoorCorpse")) fix_door_corpse();
-   if (fix_on(ini_path, "SaberSound")) fix_saber_sound();
    if (fix_on(ini_path, "InfiniteSprint")) fix_infinite_sprint();
    if (fix_on(ini_path, "Speedpack")) fix_speedpack();
    if (fix_on(ini_path, "VoteKick")) fix_vote_kick();
+   g_role = Role::Player;
+   if (fix_on(ini_path, "LateUpdates")) fix_late_updates();
+   if (fix_on(ini_path, "DoorCorpse")) fix_door_corpse();
+   if (fix_on(ini_path, "SaberSound")) fix_saber_sound();
+   g_role = Role::Both;
+   battle_fixes_frame(); // set for the menus now
+}
+
+// Each frame: when this machine starts or stops hosting, the host's fixes
+// go in or out, and the players' the other way.
+void battle_fixes_frame()
+{
+   static int applied = -1;
+   const int host = game_is_host() ? 1 : 0;
+   if (host == applied) return;
+   applied = host;
+   int on = 0, off = 0;
+   auto active = [host](const CodePatch& p) { return p.role == Role::Both || (p.role == Role::Host) == (host == 1); };
+   // Put back what is out (newest first, in case two changes touch the same
+   // bytes), then put in what is in (oldest first).
+   for (auto it = g_patches.rbegin(); it != g_patches.rend(); ++it)
+      if (!active(*it)) {
+         raw_write(it->at, it->original, it->n);
+         off++;
+      }
+   for (const CodePatch& p : g_patches)
+      if (active(p)) {
+         raw_write(p.at, p.fixed, p.n);
+         if (p.role != Role::Both) on++;
+      }
+   log_line("Fix: %s: %d host-only and player-only changes in, %d out", host ? "hosting" : "playing (or in the menus)",
+            on, off);
 }

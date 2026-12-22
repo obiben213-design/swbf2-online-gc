@@ -33,7 +33,9 @@ bool battle_side_select_found();
 // In a battle: where the player with this in-game name is, and their team.
 // False if they have no soldier right now (dead, not spawned) or positions
 // cannot be read.
-bool battle_player_spot(const char* name, float pos[3], int* team);
+// axes (optional, 6 floats): the soldier's right and up directions, all 0
+// when they could not be read.
+bool battle_player_spot(const char* name, float pos[3], int* team, float* axes = nullptr);
 
 // This machine's faction's team in the current battle (1 or 2), or 0 if not
 // known. The side select's choice is turned into it (see hooks.cpp).

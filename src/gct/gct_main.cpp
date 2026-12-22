@@ -20,6 +20,7 @@
 #include "gc_sync.hpp"
 #include "battle.hpp"
 #include "voice.hpp"
+#include "net_objects.hpp"
 #include "../net/net.hpp"
 #include "log.hpp"
 #include "version.hpp"
@@ -113,6 +114,7 @@ static LONG WINAPI first_look(EXCEPTION_POINTERS* info)
    log_line("Fault: exception 0x%08lX at %s+0x%lX (%s 0x%08lX)", (unsigned long)code, base ? base + 1 : name,
             (unsigned long)(mod ? at - (uintptr_t)mod : 0),
             rec->NumberParameters >= 1 && rec->ExceptionInformation[0] ? "writing" : "reading", target);
+   if (mod && mod == GetModuleHandleA(nullptr)) net_objects_on_fault(info, (unsigned long)(at - (uintptr_t)mod));
    return EXCEPTION_CONTINUE_SEARCH;
 }
 

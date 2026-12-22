@@ -1085,14 +1085,21 @@ gct_mp_code = make_screen("gct_mp_code", code_layout, 0, {
 
 -- ---- Voice chat screen ---------------------------------------------------------------
 -- Voice chat on or off on this machine, push to talk or always on, the
--- talk key (press the button, then the key), and a volume slider for each other
--- player, like the game's own sound options (drag or click on a slider;
--- 100% in the middle, up to 200%, all the way left mutes). Volumes are saved
+-- talk key (press the button, then the key), how voices fade with distance
+-- in battles, and sliders like the game's own sound options (drag or click):
+-- "All voices" (everyone, 0 to 400%), "My mic boost" (how loud everyone
+-- else hears you, 50 to 400%), then one for each other player (100% in the
+-- middle, up to 200%, all the way left mutes). Player volumes are saved
 -- per Steam account. The same can be done with chat commands on the galaxy
 -- (chat.lua): /voice off, /mute name, /volume name 50.
 
 K.kVoiceRows = 8
-K.voice_layout = new_layout("ifs.meta.title", { "toggle", "mic", "key" })
+K.voice_layout = new_layout("ifs.meta.title", { "toggle", "mic", "key", "fade" })
+-- The first rows are this machine's own sliders; the players come after.
+K.voice_own = {
+   { id = "*all", name = "All voices", lo = 0, hi = 400 },
+   { id = "*boost", name = "My mic boost", lo = 50, hi = 400 },
+}
 K.kVoiceRowY = 30 -- pixels between player rows
 
 -- The other players in this game (host: its seats; player: the host's
@@ -1149,27 +1156,55 @@ local function voice_refresh(this)
    this.buttons.key.hidden = not (on and GCT_VoiceListenKey) or open_mic
    set_label(this, "mic", "Microphone: " .. (open_mic and "Always on" or "Push to talk"))
    set_label(this, "key", listening and "Talk key: press a key...  (click or Esc cancels)" or ("Talk key: " .. GCT_VoiceKey()))
+   this.buttons.fade.hidden = not (on and GCT_VoiceFade)
+   if GCT_VoiceFade then
+      set_label(this, "fade", "Fade with distance: " .. (GCT_VoiceFade() == "clear" and "Clear" or "Realistic"))
+   end
    local players = gct_voice_players()
+   -- This machine's own sliders first (when this version has them), then
+   -- one per player.
+   local list = {}
+   if GCT_VoiceMaster and GCT_VoiceMicBoost then
+      for _, own in ipairs(K.voice_own) do
+         table.insert(list, own)
+      end
+   end
+   for _, p in ipairs(players) do
+      table.insert(list, { id = p.id, name = p.name, lo = 0, hi = 200 })
+   end
    this.voice_ids = {}
+   this.voice_rows = {}
    for i = 1, (this.rows and K.kVoiceRows or 0) do
-      local p = on and players[i]
+      local p = on and list[i]
       local rows = this.rows
       IFObj_fnSetVis(rows["name" .. i], p and true or false)
       IFObj_fnSetVis(rows["slider" .. i], p and true or false)
       IFObj_fnSetVis(rows["pct" .. i], p and true or false)
       if p then
          this.voice_ids["v" .. i] = p.id
-         local v = GCT_VoiceVolume(p.id)
+         this.voice_rows["v" .. i] = p
+         local v
+         if p.id == "*all" then
+            v = GCT_VoiceMaster()
+         elseif p.id == "*boost" then
+            v = GCT_VoiceMicBoost()
+         else
+            v = GCT_VoiceVolume(p.id)
+         end
          IFText_fnSetUString(rows["name" .. i], U(p.name))
-         -- Green while they talk.
-         if GCT_VoiceTalking(p.id) then
+         -- Green while they talk (your own boost row: while you talk).
+         local talking = (p.id == "*boost" and GCT_VoiceTalking(GCT_NetSelf())) or
+                         (string.sub(p.id, 1, 1) ~= "*" and GCT_VoiceTalking(p.id))
+         if talking then
             IFObj_fnSetColor(rows["name" .. i], 120, 230, 120)
+         elseif string.sub(p.id, 1, 1) == "*" then
+            IFObj_fnSetColor(rows["name" .. i], 200, 200, 140)
          else
             IFObj_fnSetColor(rows["name" .. i], 255, 255, 255)
          end
          IFText_fnSetUString(rows["pct" .. i], U((v <= 0) and "muted" or (v .. "%")))
          local slider = rows["slider" .. i]
-         slider.thumbposn = v / 200
+         slider.thumbposn = (v - p.lo) / (p.hi - p.lo)
          HSlider_MoveThumb(slider)
          HSlider_fnSetAlpha(slider, (gMouseOverHorz == slider) and 1.0 or 0.5)
       end
@@ -1196,19 +1231,26 @@ end
 -- it is on the slider (or a step left or right with the arrow keys).
 local function voice_slide(this, step)
    local slider = gMouseOverHorz
-   local id = slider and this.voice_ids and this.voice_ids[slider.tag]
-   if not id then
+   local row = slider and this.voice_rows and this.voice_rows[slider.tag]
+   if not row then
       return false
+   end
+   local id = row.id
+   local get, set = GCT_VoiceVolume, GCT_VoiceSetVolume
+   if id == "*all" then
+      get, set = function() return GCT_VoiceMaster() end, function(_, v) GCT_VoiceSetMaster(v) end
+   elseif id == "*boost" then
+      get, set = function() return GCT_VoiceMicBoost() end, function(_, v) GCT_VoiceSetMicBoost(v) end
    end
    local v
    if step then
-      v = GCT_VoiceVolume(id) + step
+      v = get(id) + step
    elseif slider.fHitX then
-      v = math.floor(slider.fHitX * 200 / 5 + 0.5) * 5 -- in steps of 5%
+      v = row.lo + math.floor(slider.fHitX * (row.hi - row.lo) / 5 + 0.5) * 5 -- in steps of 5%
    else
       return false
    end
-   GCT_VoiceSetVolume(id, math.max(0, math.min(200, v)))
+   set(id, math.max(row.lo, math.min(row.hi, v)))
    voice_refresh(this)
    return true
 end
@@ -1264,6 +1306,8 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
          GCT_VoiceSetOpenMic(not GCT_VoiceOpenMic())
       elseif this.CurButton == "key" then
          GCT_VoiceListenKey(true)
+      elseif this.CurButton == "fade" and GCT_VoiceSetFade then
+         GCT_VoiceSetFade(GCT_VoiceFade() == "clear" and "realistic" or "clear")
       end
       voice_refresh(this)
    end,
@@ -1275,7 +1319,7 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
       end
       ScriptCB_PopScreen()
    end,
-}, 0.33)
+}, 0.30) -- a little higher than before: four buttons now, above the sliders
 
 gct_mp_online = make_screen("gct_mp_online", hub_layout, 0, {
    Enter = function(this, bFwd)
