@@ -43,6 +43,7 @@ if type(live) == "table" then
    local all_in_at -- when everyone had loaded (the battle starts 5 s later)
    local last_note = now()
    local gone = {}
+   local gone_at = {} -- host: when a player surrendered (still leaving the session)
    local out = {} -- players who have left the end-of-battle stats
    local surrendered = {} -- co-op players who quit on purpose
 
@@ -202,6 +203,30 @@ if type(live) == "table" then
                GCT_Log("battle: team " .. team .. " has the leader bonus and " .. table.getn(peers) ..
                        " players; the host picks the hero, in turn")
             end
+         end
+      end
+   end
+
+   -- The leader bonus on one side turns on the game's multiplayer hero
+   -- system, which unlocked a hero for the other side too. The host keeps
+   -- the hero of a side without the bonus locked.
+   local no_leader = {} -- battle team -> true
+   if GCT_NetIsHost() and GCT_BattleBlockHero and GetTeamFactionId and type(live.codes) == "table" and
+      type(live.msg) == "table" and type(live.msg.bonus) == "table" then
+      local any = false
+      for gc_team = 1, 2 do
+         local bonus = live.msg.bonus[gc_team]
+         if type(bonus) == "string" and string.find(bonus, "leader$") then
+            any = true
+         end
+      end
+      for gc_team = 1, 2 do
+         local bonus = live.msg.bonus[gc_team]
+         local id = side_ids[live.codes[gc_team]]
+         local team = id and ((GetTeamFactionId(1) == id and 1) or (GetTeamFactionId(2) == id and 2)) or nil
+         if any and team and not (type(bonus) == "string" and string.find(bonus, "leader$")) then
+            no_leader[team] = true
+            GCT_Log("battle: team " .. team .. " has no leader bonus; the host keeps its hero locked")
          end
       end
    end
@@ -506,11 +531,19 @@ if type(live) == "table" then
       if type(m) ~= "table" then
          return
       end
+      if m.kind == "voice_rule" and not GCT_NetIsHost() then
+         -- The host's voice setting (a player is connected to the host alone).
+         if GCT_VoiceSetEveryoneOff then
+            GCT_VoiceSetEveryoneOff(m.off == true)
+         end
+         return
+      end
       if m.kind == "battle_loaded" and GCT_NetIsHost() then
          loaded[from] = true
          GCT_Log("battle: " .. GCT_NetName(from) .. " has loaded")
       elseif m.kind == "battle_surrender" and GCT_NetIsHost() then
          gone[from] = true
+         gone_at[from] = gone_at[from] or now()
          if live.mode == "versus" and type(live.teams) == "table" and live.teams[from] then
             host_surrender(live.teams[from], GCT_NetName(from))
          else
@@ -525,7 +558,7 @@ if type(live) == "table" then
             stock_quit_to_shell()
          end
       elseif m.kind == "battle_out" and GCT_NetIsHost() then
-         out[from] = true
+         out[from] = out[from] or now()
          GCT_Log("battle: " .. GCT_NetName(from) .. " is leaving the stats")
       elseif m.kind == "battle_left" and GCT_NetIsHost() then
          if type(m.winner) == "number" and m.winner > 0 then
@@ -602,9 +635,16 @@ if type(live) == "table" then
    local stats_ticks -- ticks left before the stats close
    local left -- this machine has left the stats
 
+   -- A player who says they are leaving (or surrendered) is still in the
+   -- game's session for a moment while their game closes the battle; the
+   -- host waits a little longer, or it ended the session under them and
+   -- they saw "connection lost" (0.9.61: the host left 0.1 s after a
+   -- player's surrender). A player whose connection dropped is out at once.
+   local kOutGrace = 3 -- seconds
    local function all_out()
       for _, peer in ipairs(live.players or {}) do
-         if not out[peer] and not gone[peer] then
+         local at = out[peer] or gone_at[peer]
+         if not (gone[peer] and not gone_at[peer]) and not (at and now() - at >= kOutGrace) then
             return false
          end
       end
@@ -653,6 +693,75 @@ if type(live) == "table" then
             return leave_stats(function() return quit(unpack(args)) end)
          end
       end
+   end
+
+   -- Voice chat in the battle's pause menu. Its Friends and Recent buttons
+   -- (unused on PC in these battles) become "Voice chat: On/Off" and "All
+   -- voices: N%" (each press a step louder, round to muted). Existing buttons
+   -- are reused: the menu is built before this script runs.
+   local kVoiceSteps = { 0, 25, 50, 75, 100, 125, 150, 175, 200 }
+   local function pause_voice_labels(menu)
+      local b = type(menu) == "table" and type(menu.buttons) == "table" and menu.buttons
+      if not (b and b.friends and b.recent and RoundIFButtonLabel_fnSetUString and GCT_VoiceEnabled) then
+         return false
+      end
+      local host_off = GCT_VoiceEveryoneOff and GCT_VoiceEveryoneOff()
+      local text
+      if host_off then
+         text = "Voice chat: off (the host turned it off)"
+      else
+         text = "Voice chat: " .. (GCT_VoiceEnabled() and "On" or "Off")
+      end
+      RoundIFButtonLabel_fnSetUString(b.friends, ScriptCB_tounicode(text))
+      local v = GCT_VoiceMaster and GCT_VoiceMaster() or 100
+      RoundIFButtonLabel_fnSetUString(b.recent, ScriptCB_tounicode("All voices: " .. ((v <= 0) and "muted" or (v .. "%"))))
+      return true
+   end
+   if type(ifs_pausemenu) == "table" and type(ifs_pausemenu.Enter) == "function" and ShowHideVerticalButtons
+      and type(ifspausemenu_vbutton_layout) == "table" and GCT_VoiceEnabled then
+      local stock_enter = ifs_pausemenu.Enter
+      ifs_pausemenu.Enter = function(this, a, b, c)
+         local r = stock_enter(this, a, b, c)
+         if pause_voice_labels(this) then
+            this.buttons.friends.hidden = nil
+            this.buttons.recent.hidden = nil
+            local cur = this.CurButton
+            local first = ShowHideVerticalButtons(this.buttons, ifspausemenu_vbutton_layout)
+            this.CurButton = cur or first
+            if SetCurButton then
+               SetCurButton(this.CurButton)
+            end
+         end
+         return r
+      end
+      local stock_accept = ifs_pausemenu.Input_Accept
+      ifs_pausemenu.Input_Accept = function(this, a, b)
+         if this.CurButton == "friends" or this.CurButton == "recent" then
+            if ifelm_shellscreen_fnPlaySound then
+               ifelm_shellscreen_fnPlaySound(this.acceptSound)
+            end
+            if this.CurButton == "friends" and not (GCT_VoiceEveryoneOff and GCT_VoiceEveryoneOff()) then
+               GCT_VoiceSetEnabled(not GCT_VoiceEnabled())
+            elseif this.CurButton == "recent" and GCT_VoiceMaster then
+               local v = GCT_VoiceMaster()
+               local nxt = 0
+               for _, step in ipairs(kVoiceSteps) do
+                  if step > v then
+                     nxt = step
+                     break
+                  end
+               end
+               GCT_VoiceSetMaster(nxt)
+               GCT_Log("battle: all voices " .. nxt .. "% (pause menu)")
+            end
+            pause_voice_labels(this)
+            return
+         end
+         if stock_accept then
+            return stock_accept(this, a, b)
+         end
+      end
+      GCT_Log("battle: voice chat buttons in the pause menu")
    end
 
    function gct_on_frame()
@@ -707,6 +816,9 @@ if type(live) == "table" then
       if begun then
          tend_ai_leaders()
          tend_human_leaders()
+      end
+      for team, _ in pairs(no_leader) do
+         GCT_BattleBlockHero(team)
       end
       if GCT_NetIsHost() and not begun then
          if everyone_in() and not all_in_at then

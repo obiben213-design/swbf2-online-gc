@@ -121,6 +121,7 @@ Peer* find_peer(PeerId id)
 }
 
 VoiceHandler g_voice_handler = nullptr;
+bool g_voice_relay = true; // host: passes players' voice on (off: the host turned voice off for everyone)
 
 void send_voice_to_all(PeerId speaker, const uint8_t* data, size_t size, PeerId except)
 {
@@ -145,6 +146,7 @@ void handle_voice(PeerId id, Peer& p, const wire::Message& m)
    const uint8_t* data = (const uint8_t*)m.voice.data();
    if (g_transport->is_host()) {
       if (m.voice_speaker != 0) return; // a player says nothing about who is talking
+      if (!g_voice_relay) return;
       if (g_voice_handler) g_voice_handler(id, data, m.voice.size());
       send_voice_to_all(id, data, m.voice.size(), id);
    } else {
@@ -418,6 +420,11 @@ void net_send_voice(const uint8_t* data, size_t size)
    // The host's own voice goes out saying it is the host's; a player's goes
    // to the host with no name on it.
    send_voice_to_all(g_transport->is_host() ? net_self_id() : 0, data, size, 0);
+}
+
+void net_set_voice_relay(bool on)
+{
+   g_voice_relay = on;
 }
 
 void net_set_voice_handler(VoiceHandler handler)

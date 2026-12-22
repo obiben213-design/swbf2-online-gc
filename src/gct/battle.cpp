@@ -264,6 +264,30 @@ int __cdecl GCT_BattleHero(lua_State* L)
    return 4;
 }
 
+// GCT_BattleBlockHero(team): host only, called every frame for a team with no
+// leader bonus. The leader bonus turns on the game's multiplayer hero system,
+// whose own rules unlocked a hero for the other team too (0.9.61: the CIS got
+// Count Dooku when only the Republic had bought the bonus). This keeps that
+// team's hero locked: no hero is waiting for a player to spawn as. A
+// hero already on the field is left alone (it ends when it dies).
+int __cdecl GCT_BattleBlockHero(lua_State* L)
+{
+   static bool logged[3] = {};
+   const int team = (int)lua::tonumber(L, 1);
+   if (!g_hero_ready || team < 1 || team > 2) return 0;
+   bool* unlocked = game_ptr<bool*>(addr::netHeroUnlocked);
+   int* next = game_ptr<int*>(addr::netHeroNextPlayerID);
+   if (unlocked[team] || next[team] != -1) {
+      if (!logged[team]) {
+         logged[team] = true;
+         log_line("Battle: team %d has no leader bonus; its hero is kept locked", team);
+      }
+      unlocked[team] = false;
+      next[team] = -1;
+   }
+   return 0;
+}
+
 // GCT_BattleSetAIHero(team, character): host only. Makes an AI character the
 // team's hero; the game gives it the hero class the next time it spawns, and
 // clears the slot when the hero dies. Only into an empty slot.
@@ -868,6 +892,7 @@ void battle_register(lua_State* L)
    lua::set_global_function(L, "GCT_BattleHero", GCT_BattleHero);
    lua::set_global_function(L, "GCT_BattleSetAIHero", GCT_BattleSetAIHero);
    lua::set_global_function(L, "GCT_BattleSetHeroPlayer", GCT_BattleSetHeroPlayer);
+   lua::set_global_function(L, "GCT_BattleBlockHero", GCT_BattleBlockHero);
    lua::set_global_function(L, "GCT_BattleHeroesOn", GCT_BattleHeroesOn);
    lua::set_global_function(L, "GCT_BattleRealResult", GCT_BattleRealResult);
    lua::set_global_function(L, "GCT_BattleForceResult", GCT_BattleForceResult);

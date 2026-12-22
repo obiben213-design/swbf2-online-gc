@@ -3418,14 +3418,58 @@ for i = 1, table.getn(locked_screens) do
 end
 
 -- The pause menu: online players other than the host cannot load or cheat.
+-- In an online game its Friends button (unused on PC) opens the Voice chat
+-- screen instead.
 wrap(ifs_freeform_menu, "Input_Accept", function(original)
    return function(self, a, b)
       if turn_state() and not GCT_NetIsHost() and (self.CurButton == "load" or self.CurButton == "cheat") then
          return
       end
+      if turn_state() and self.CurButton == "friends" and gct_mp_voice then
+         if ifelm_shellscreen_fnPlaySound then
+            ifelm_shellscreen_fnPlaySound(self.acceptSound)
+         end
+         GCT_Log("Galactic Conquest menu: voice chat")
+         if ifs_movietrans_PushScreen then
+            ifs_movietrans_PushScreen(gct_mp_voice)
+         else
+            ScriptCB_PushScreen("gct_mp_voice")
+         end
+         return
+      end
       return original(self, a, b)
    end
 end)
+
+-- Shows the menu's Friends button as "Voice chat" in an online game (and
+-- puts it back as it was otherwise).
+function gct_menu_voice_button(menu, layout)
+   local b = type(menu) == "table" and type(menu.buttons) == "table" and menu.buttons.friends
+   if type(b) ~= "table" or type(layout) ~= "table" or not ShowHideVerticalButtons then
+      return
+   end
+   if turn_state() and gct_mp_voice then
+      b.hidden = nil
+      if RoundIFButtonLabel_fnSetUString then
+         RoundIFButtonLabel_fnSetUString(b, ScriptCB_tounicode("Voice chat"))
+      end
+      b.gct_voice = true
+   elseif b.gct_voice then
+      b.gct_voice = nil
+      if RoundIFButtonLabel_fnSetString then
+         RoundIFButtonLabel_fnSetString(b, "ifs.onlinelobby.friendslist")
+      end
+      return -- the menu's own Enter set it hidden or not already
+   else
+      return
+   end
+   local cur = menu.CurButton
+   local first = ShowHideVerticalButtons(menu.buttons, layout)
+   menu.CurButton = cur or first
+   if SetCurButton then
+      SetCurButton(menu.CurButton)
+   end
+end
 
 -- The AI's turn runs only on the host. Players just watch.
 wrap(ifs_freeform_ai, "Enter", function(original)
@@ -3471,7 +3515,9 @@ wrap(ifs_freeform_menu, "Enter", function(original)
    return function(self, a, b)
       GCT_Log("the Galactic Conquest menu opened")
       gct_menu_choice = nil
-      return original(self, a, b)
+      local r = original(self, a, b)
+      gct_menu_voice_button(self, ifsfreeformmenu_vbutton_layout)
+      return r
    end
 end)
 wrap(ifs_freeform_menu, "Input_Accept", function(original)

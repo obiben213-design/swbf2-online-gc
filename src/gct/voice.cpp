@@ -34,7 +34,10 @@
 //   Range=100      metres where a voice is gone
 //   Fade=0         0: realistic (Vivox's inverse by distance), 1: clear
 //   Rolloff=100    how strongly the realistic fade drops, in percent
-//   Volume=100     everyone's volume in percent (up to 400)
+//   AllVoices=100  everyone's volume in percent (0 to 200; 100 is the
+//                  middle of the slider and the normal level). Replaces
+//                  Volume (0.9.61 and older), where 300 was this level:
+//                  an old Volume is read as a third of it.
 //   MicBoost=100   your own voice's level for everyone else (50 to 400)
 //   SwapLeftRight=0  1 if voices come from the wrong side
 //   TeamOnly=0     1: in battles, only your own team hears you near them
@@ -110,7 +113,7 @@ struct Settings {
    float range = 100.0f;
    int fade = 0;          // 0 realistic, 1 clear
    float rolloff = 1.0f;
-   float volume = 1.0f;   // Volume / 100
+   float volume = 1.0f;   // AllVoices / 100
    int mic_boost = 100;   // percent
    bool swap_lr = false;
    bool team_only = false;
@@ -139,6 +142,11 @@ struct Incoming {
 std::vector<Incoming> g_incoming;            // main -> voice thread: to decode and play
 std::vector<std::string> g_outgoing;         // voice thread -> main: to send
 volatile bool g_online = false;              // set by the main thread each frame
+// The host turned voice chat off for everyone in its game: nobody sends or
+// plays voice, and the host passes none on. Set on the host from its Voice
+// chat screen, on a player from the host's message (a player is connected to
+// the host alone). Cleared when this machine is in no online game.
+volatile bool g_host_off = false;
 volatile bool g_steam_ready = false;
 
 bool g_recording = false;
@@ -162,8 +170,10 @@ bool g_was_battle = false;
 // Steam's voices come out quiet next to the game's sounds; every voice is
 // raised by this much, and a soft limit keeps loud ones from crackling.
 // Tuned in play: Volume=300 with a player at 180% on 0.9.56 (2.5 x 3 x 1.8)
-// is now the normal level, Volume=100 with every player at 100%.
-constexpr float kVoiceBoost = 13.5f;
+// was the 0.9.57 normal level; testers then settled on three times that
+// (Volume=300 on 0.9.61), which is now AllVoices=100 with every player at
+// 100%.
+constexpr float kVoiceBoost = 40.5f;
 
 // Left and right levels for a pan (-1 left .. 1 right), equal loudness
 // across (constant power). Never fully to one side: a voice beside you is
@@ -270,7 +280,7 @@ void on_voice(PeerId speaker, const uint8_t* data, size_t size)
 {
    if (size < 2) return; // the boost byte and some voice
    g_heard[speaker] = GetTickCount();
-   if (!g_settings.enabled || player_volume(speaker) == 0) return;
+   if (!g_settings.enabled || g_host_off || player_volume(speaker) == 0) return;
    int boost = (int)data[0] * 5;
    if (boost < 50) boost = 50;
    if (boost > 400) boost = 400;
@@ -437,7 +447,7 @@ bool game_window_active()
 void update_recording()
 {
    const bool online = g_online;
-   const bool want = online && g_settings.enabled && !g_listening &&
+   const bool want = online && g_settings.enabled && !g_host_off && !g_listening &&
                      (g_settings.open_mic || (game_window_active() && (GetAsyncKeyState(g_settings.key) & 0x8000)));
    if (want && !g_recording) {
       steam_voice_record(true);
@@ -669,21 +679,48 @@ int __cdecl GCT_VoiceSetOpenMic(lua_State* L)
    return 0;
 }
 
-// GCT_VoiceMaster(): everyone's volume in percent (Volume in gct.ini).
+// GCT_VoiceMaster(): everyone's volume in percent (AllVoices in gct.ini;
+// 100 is normal).
 int __cdecl GCT_VoiceMaster(lua_State* L)
 {
    lua::pushnumber(L, (float)(int)(g_settings.volume * 100.0f + 0.5f));
    return 1;
 }
 
-// GCT_VoiceSetMaster(percent): 0 to 400. Saved.
+// GCT_VoiceSetMaster(percent): 0 to 200. Saved.
 int __cdecl GCT_VoiceSetMaster(lua_State* L)
 {
    int v = (int)lua::tonumber(L, 1);
    if (v < 0) v = 0;
-   if (v > 400) v = 400;
+   if (v > 200) v = 200;
    g_settings.volume = (float)v / 100.0f;
-   WritePrivateProfileStringA("Voice", "Volume", std::to_string(v).c_str(), g_ini);
+   WritePrivateProfileStringA("Voice", "AllVoices", std::to_string(v).c_str(), g_ini);
+   return 0;
+}
+
+// GCT_VoiceEveryoneOff(): true if the host has turned voice chat off for
+// everyone in this game.
+int __cdecl GCT_VoiceEveryoneOff(lua_State* L)
+{
+   lua::pushboolean(L, g_host_off ? 1 : 0);
+   return 1;
+}
+
+// GCT_VoiceSetEveryoneOff(off): the host's choice. On the host, from its
+// Voice chat screen (the scripts then tell the players); on a player, from
+// the host's message. Only works while in an online game.
+int __cdecl GCT_VoiceSetEveryoneOff(lua_State* L)
+{
+   const bool off = lua::toboolean(L, 1) != 0;
+   if (!net_active()) return 0;
+   if (off != g_host_off) {
+      g_host_off = off;
+      log_line(off ? "Voice: the host turned voice chat off for everyone" : "Voice: the host turned voice chat back on");
+      if (off) {
+         std::lock_guard<std::mutex> hold(g_lock);
+         for (auto& entry : g_speakers) entry.second->count = 0; // stop what is playing
+      }
+   }
    return 0;
 }
 
@@ -754,6 +791,8 @@ void voice_register(lua_State* L)
    lua::set_global_function(L, "GCT_VoiceSetOpenMic", GCT_VoiceSetOpenMic);
    lua::set_global_function(L, "GCT_VoiceMaster", GCT_VoiceMaster);
    lua::set_global_function(L, "GCT_VoiceSetMaster", GCT_VoiceSetMaster);
+   lua::set_global_function(L, "GCT_VoiceEveryoneOff", GCT_VoiceEveryoneOff);
+   lua::set_global_function(L, "GCT_VoiceSetEveryoneOff", GCT_VoiceSetEveryoneOff);
    lua::set_global_function(L, "GCT_VoiceMicBoost", GCT_VoiceMicBoost);
    lua::set_global_function(L, "GCT_VoiceSetMicBoost", GCT_VoiceSetMicBoost);
    lua::set_global_function(L, "GCT_VoiceFade", GCT_VoiceFade);
@@ -781,9 +820,15 @@ void voice_init(const char* ini_path)
    s.swap_lr = GetPrivateProfileIntA("Voice", "SwapLeftRight", 0, ini_path) != 0;
    if (s.full_volume < 0) s.full_volume = 0;
    if (s.range <= s.full_volume + 1) s.range = s.full_volume + 1;
-   int volume = (int)GetPrivateProfileIntA("Voice", "Volume", 100, ini_path);
+   int volume = (int)GetPrivateProfileIntA("Voice", "AllVoices", -1, ini_path);
+   if (volume < 0) {
+      // 0.9.61 and older: Volume, where 300 is today's 100.
+      const int old = (int)GetPrivateProfileIntA("Voice", "Volume", -1, ini_path);
+      volume = old >= 0 ? (old + 1) / 3 : 100;
+      if (old >= 0) log_line("Voice: Volume=%d in gct.ini read as AllVoices=%d", old, volume);
+   }
    if (volume < 0) volume = 0;
-   if (volume > 400) volume = 400;
+   if (volume > 200) volume = 200;
    s.volume = (float)volume / 100.0f;
    s.team_only = GetPrivateProfileIntA("Voice", "TeamOnly", 0, ini_path) != 0;
    net_set_voice_handler(on_voice);
@@ -795,6 +840,11 @@ void voice_init(const char* ini_path)
 void voice_frame(bool in_battle)
 {
    g_online = net_active();
+   if (!g_online && g_host_off) {
+      g_host_off = false; // out of that game
+      log_line("Voice: out of the online game; the host's voice setting no longer applies");
+   }
+   net_set_voice_relay(!g_host_off);
    g_steam_ready = steam_voice_ready();
    if (!g_steam_ready) return;
    if (!g_said_ready && g_settings.enabled) {

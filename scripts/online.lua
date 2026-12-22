@@ -129,7 +129,13 @@ local function relayout(screen, layout, fresh)
    local keep = screen.CurButton
    local first = ShowHideVerticalButtons(screen.buttons, layout)
    local b = not fresh and keep and type(screen.buttons) == "table" and screen.buttons[keep]
-   if type(b) == "table" and not b.hidden then
+   if not fresh and keep == nil then
+      -- The mouse is on no button (the game clears the selection as the
+      -- mouse moves off one). A refresh keeps it that way: picking the first
+      -- button again made a click anywhere on the screen press that button
+      -- (the voice screen's on/off button flipped on every click).
+      screen.CurButton = nil
+   elseif type(b) == "table" and not b.hidden then
       screen.CurButton = keep
    else
       screen.CurButton = first or keep
@@ -304,6 +310,14 @@ local function ping_color(ms)
    return { 255, 110, 100 }
 end
 
+-- Host, versus: its side when it starts one of the game's even splits.
+K.kEvenSideOrder = { "first", "second", "random" }
+K.kEvenSideLabel = { first = "Rebels/Republic", second = "Empire/CIS", random = "Random" }
+function gct_room_even_label()
+   local v = GCT_KeepGet("even_side")
+   return "Your side in even splits: " .. (K.kEvenSideLabel[v] or K.kEvenSideLabel.first)
+end
+
 local function room_refresh(this)
    local s = settings()
    local host = hosting()
@@ -384,11 +398,14 @@ local function room_refresh(this)
       note = "The host is picking the galaxy..."
    end
    set_line(this, 11, note)
-   -- Buttons: Start for the host; a side switch for versus players.
+   -- Buttons: Start for the host; a side switch for versus players. The
+   -- versus host picks its side for the game's even splits here (it was a
+   -- row on Remaster's Galactic Conquest page, where a row added below the
+   -- page's own took no clicks).
    this.buttons.start.hidden = not host
-   this.buttons.side.hidden = host or mode ~= "versus"
+   this.buttons.side.hidden = mode ~= "versus"
    set_label(this, "start", "Start")
-   set_label(this, "side", "Switch side")
+   set_label(this, "side", host and gct_room_even_label() or "Switch side")
    set_label(this, "voice", "Voice chat")
    set_label(this, "leave", "Leave")
    set_title(this, host and "Waiting room (you are hosting)" or "Waiting room")
@@ -477,6 +494,14 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
          else
             room_note = "Open Galactic Conquest from the single player menu to start."
          end
+      elseif this.CurButton == "side" and hosting() then
+         local v = GCT_KeepGet("even_side")
+         if not K.kEvenSideLabel[v] then
+            v = "first"
+         end
+         GCT_KeepSet("even_side", next_in(K.kEvenSideOrder, v))
+         log("the host's side in even splits: " .. tostring(GCT_KeepGet("even_side")))
+         room_refresh(this)
       elseif this.CurButton == "side" and room_host then
          local mine = "other"
          if type(gct_room) == "table" then
@@ -1087,19 +1112,45 @@ gct_mp_code = make_screen("gct_mp_code", code_layout, 0, {
 -- Voice chat on or off on this machine, push to talk or always on, the
 -- talk key (press the button, then the key), how voices fade with distance
 -- in battles, and sliders like the game's own sound options (drag or click):
--- "All voices" (everyone, 0 to 400%), "My mic boost" (how loud everyone
--- else hears you, 50 to 400%), then one for each other player (100% in the
--- middle, up to 200%, all the way left mutes). Player volumes are saved
--- per Steam account. The same can be done with chat commands on the galaxy
--- (chat.lua): /voice off, /mute name, /volume name 50.
+-- "All voices" (everyone, 0 to 200%), "My mic boost" (how loud everyone
+-- else hears you, 50 to 400%), then one for each other player (0 to 200%,
+-- all the way left mutes). Every slider has 100%, the normal level, in the
+-- middle. Player volumes are saved per Steam account. The host can also
+-- turn voice chat off for everyone in its game. The screen opens from the
+-- online menus, the waiting room and the galaxy's pause menu (the battle's
+-- pause menu has an on/off and an All voices button). The same can be done
+-- with chat commands on the galaxy (chat.lua): /voice off, /mute name,
+-- /volume name 50.
 
 K.kVoiceRows = 8
-K.voice_layout = new_layout("ifs.meta.title", { "toggle", "mic", "key", "fade" })
+K.voice_layout = new_layout("ifs.meta.title", { "toggle", "everyone", "mic", "key", "fade" })
 -- The first rows are this machine's own sliders; the players come after.
+-- Every slider has 100% (the normal level) in the middle: below it the
+-- slider runs from lo to 100, above it from 100 to hi.
 K.voice_own = {
-   { id = "*all", name = "All voices", lo = 0, hi = 400 },
-   { id = "*boost", name = "My mic boost", lo = 50, hi = 400 },
+   { id = "*all", name = "All voices", lo = 0, mid = 100, hi = 200 },
+   { id = "*boost", name = "My mic boost", lo = 50, mid = 100, hi = 400 },
 }
+
+-- Where on a slider (0 to 1) a value goes, and the value at a place on it.
+function K.voice_pos(row, v)
+   local mid = row.mid or (row.lo + row.hi) / 2
+   if v <= mid then
+      return 0.5 * (v - row.lo) / (mid - row.lo)
+   end
+   return 0.5 + 0.5 * (v - mid) / (row.hi - mid)
+end
+
+function K.voice_value(row, pos)
+   local mid = row.mid or (row.lo + row.hi) / 2
+   local v
+   if pos <= 0.5 then
+      v = row.lo + (mid - row.lo) * pos * 2
+   else
+      v = mid + (row.hi - mid) * (pos - 0.5) * 2
+   end
+   return math.floor(v / 5 + 0.5) * 5 -- in steps of 5%
+end
 K.kVoiceRowY = 30 -- pixels between player rows
 
 -- The other players in this game (host: its seats; player: the host's
@@ -1128,6 +1179,22 @@ function gct_voice_players()
    return list
 end
 
+-- Host: tells the players whether voice chat is off for everyone (sent when
+-- the host changes it, and to each player as they join).
+function gct_send_voice_rule(peer)
+   if not (GCT_NetIsHost() and GCT_VoiceEveryoneOff) then
+      return
+   end
+   local msg = { kind = "voice_rule", off = GCT_VoiceEveryoneOff() and true or false }
+   if peer then
+      GCT_GcSend(peer, msg)
+      return
+   end
+   for _, p in ipairs(gct_voice_players()) do
+      GCT_GcSend(p.id, msg)
+   end
+end
+
 -- The player rows (a name, a slider, the percent), built with the screen.
 local function voice_build_rows(t)
    if not (NewHSlider and HSlider_MoveThumb and HSlider_fnSetAlpha and IFObj_fnSetVis) then
@@ -1149,7 +1216,12 @@ end
 
 local function voice_refresh(this)
    local on = GCT_VoiceEnabled()
+   local host_off = GCT_VoiceEveryoneOff and GCT_VoiceEveryoneOff()
    set_label(this, "toggle", "Voice chat: " .. (on and "On" or "Off"))
+   -- The host can turn voice chat off for everyone in its game.
+   this.buttons.everyone.hidden = not (GCT_VoiceSetEveryoneOff and GCT_NetIsHost() and GCT_NetActive and GCT_NetActive())
+   set_label(this, "everyone", "Voice chat for everyone in this game: " .. (host_off and "Off" or "On"))
+   on = on and not host_off
    local open_mic = GCT_VoiceOpenMic and GCT_VoiceOpenMic()
    local listening = GCT_VoiceListening and GCT_VoiceListening()
    this.buttons.mic.hidden = not (on and GCT_VoiceOpenMic)
@@ -1170,7 +1242,7 @@ local function voice_refresh(this)
       end
    end
    for _, p in ipairs(players) do
-      table.insert(list, { id = p.id, name = p.name, lo = 0, hi = 200 })
+      table.insert(list, { id = p.id, name = p.name, lo = 0, mid = 100, hi = 200 })
    end
    this.voice_ids = {}
    this.voice_rows = {}
@@ -1204,13 +1276,16 @@ local function voice_refresh(this)
          end
          IFText_fnSetUString(rows["pct" .. i], U((v <= 0) and "muted" or (v .. "%")))
          local slider = rows["slider" .. i]
-         slider.thumbposn = (v - p.lo) / (p.hi - p.lo)
+         slider.thumbposn = K.voice_pos(p, v)
          HSlider_MoveThumb(slider)
          HSlider_fnSetAlpha(slider, (gMouseOverHorz == slider) and 1.0 or 0.5)
       end
    end
    local first
-   if not on then
+   if host_off then
+      first = GCT_NetIsHost() and "Voice chat is off for everyone in your game." or
+              "The host turned voice chat off for everyone in this game."
+   elseif not on then
       first = "Voice chat is off: nobody hears you, and you hear nobody."
    elseif listening then
       first = "Press the key (or mouse button 3, 4 or 5) to talk with."
@@ -1246,7 +1321,7 @@ local function voice_slide(this, step)
    if step then
       v = get(id) + step
    elseif slider.fHitX then
-      v = row.lo + math.floor(slider.fHitX * (row.hi - row.lo) / 5 + 0.5) * 5 -- in steps of 5%
+      v = K.voice_value(row, slider.fHitX)
    else
       return false
    end
@@ -1302,6 +1377,9 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
       end
       if this.CurButton == "toggle" then
          GCT_VoiceSetEnabled(not GCT_VoiceEnabled())
+      elseif this.CurButton == "everyone" and GCT_NetIsHost() and GCT_VoiceSetEveryoneOff then
+         GCT_VoiceSetEveryoneOff(not GCT_VoiceEveryoneOff())
+         gct_send_voice_rule()
       elseif this.CurButton == "mic" then
          GCT_VoiceSetOpenMic(not GCT_VoiceOpenMic())
       elseif this.CurButton == "key" then
@@ -1319,7 +1397,7 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
       end
       ScriptCB_PopScreen()
    end,
-}, 0.30) -- a little higher than before: four buttons now, above the sliders
+}, 0.26) -- higher than the other screens: five buttons above the sliders
 
 gct_mp_online = make_screen("gct_mp_online", hub_layout, 0, {
    Enter = function(this, bFwd)
@@ -1540,6 +1618,13 @@ function gct_on_gc_message(from, m)
          room_note = ""
       end
       return
+   elseif type(m) == "table" and m.kind == "voice_rule" then
+      -- Player: the host's voice setting. A player is connected to the host
+      -- alone, so this can only have come from the host.
+      if not GCT_NetIsHost() and GCT_VoiceSetEveryoneOff then
+         GCT_VoiceSetEveryoneOff(m.off == true)
+      end
+      return
    elseif type(m) == "table" and m.kind == "room_side" then
       -- Host: a player picks a side in the waiting room (versus, before the
       -- galaxy has started).
@@ -1593,6 +1678,9 @@ function gct_on_net_event(kind, peer, text)
    if shell_on_net then
       shell_on_net(kind, peer, text)
    end
+   if GCT_NetIsHost() and kind == "joined" and GCT_VoiceEveryoneOff and GCT_VoiceEveryoneOff() then
+      gct_send_voice_rule(peer)
+   end
    if GCT_NetIsHost() and kind == "joined" and settings().privacy == "code" and GCT_KeepGet("join_code") then
       code_waiting[peer] = 0
    elseif GCT_NetIsHost() and kind == "left" then
@@ -1645,7 +1733,8 @@ K.kEven = {
 }
 K.kSides = { "first", "second", "random" }
 K.kSideNames = { first = "Rebels/Republic", second = "Empire/CIS", random = "random" }
-K.kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_even_side", "gct_online" }
+-- (The host's side in them is picked in the waiting room.)
+K.kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_online" }
 
 local function even_side()
    local s = GCT_KeepGet("even_side")

@@ -1,6 +1,6 @@
 #pragma once
 
-#define GCT_VERSION "0.9.61"
+#define GCT_VERSION "0.9.62"
 
 // Bumped whenever the network message format changes. Players with
 // different protocol versions cannot join each other.

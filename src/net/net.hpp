@@ -78,6 +78,9 @@ void net_send_voice(const uint8_t* data, size_t size);
 // Called with each piece of someone else's voice and who is talking.
 using VoiceHandler = void (*)(PeerId speaker, const uint8_t* data, size_t size);
 void net_set_voice_handler(VoiceHandler handler);
+// Host: whether players' voice is played and passed on (off when the host
+// has turned voice chat off for everyone).
+void net_set_voice_relay(bool on);
 
 // The last round trip to a joined peer in milliseconds, or -1 (not measured).
 int net_ping_ms(PeerId peer);
