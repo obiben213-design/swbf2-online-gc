@@ -1,5 +1,9 @@
 # Credits
 
+## Beta testers
+
+stormy, peridia, snailcrusher, terminator, fiend, porkchop, and everyone else who helped play test the mod up to this point.
+
 ## Opus and RNNoise (Xiph.Org Foundation and contributors)
 
 https://opus-codec.org and https://gitlab.xiph.org/xiph/rnnoise

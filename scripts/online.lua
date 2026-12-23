@@ -282,7 +282,19 @@ end
 -- ---- Screens ----------------------------------------------------------------------
 
 local hub_layout = new_layout("ifs.meta.title", { "rejoin", "find", "browse", "code", "friend", "host", "voice" })
-local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "afk", "timer", "open" })
+local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "afk", "timer", "difficulty", "rules", "open" })
+-- Co-op difficulties (shell.lua, gct_battle_rules, has what each does).
+-- Button labels stay short: one too long for its button (0.9.92, "Difficulty:
+-- Last Stand (one planet, ...)") crashed the game. What each does is on the
+-- line above the buttons.
+K.kDifficulties = { "normal", "hard", "commando", "laststand", "custom" }
+K.kDifficultyNames = { normal = "Normal", hard = "Hard", commando = "Commando", laststand = "Last Stand",
+                       custom = "Custom" }
+K.kDifficultyInfo = { normal = "The maps' own tickets and units.",
+                      hard = "Enemy (AI): +75 tickets, 24 units in the field.",
+                      commando = "Enemy (AI): +150 tickets, 32 units in the field.",
+                      laststand = "You start with one planet. Enemy (AI) as Commando.",
+                      custom = "You set each side's tickets and units (Custom rules)." }
 K.kMaxPlayers = 64
 local room_layout = new_layout("ifs.meta.title", { "start", "side", "voice", "leave" })
 K.kFriendButtons = 8
@@ -337,6 +349,11 @@ local function room_refresh(this)
    else
       head = "Joining..."
    end
+   -- Co-op's difficulty (0.9.92), short: the name before its brackets.
+   local diff = host and s.mode == "coop" and (s.difficulty or "normal") or (not host and info.difficulty)
+   if diff and K.kDifficultyNames[diff] then
+      head = head .. ", " .. string.gsub(K.kDifficultyNames[diff], " %(.*", "")
+   end
    if mode then
       head = head .. ", " .. table.getn(players) .. (info.max and ("/" .. info.max) or "") .. " players"
    end
@@ -359,13 +376,22 @@ local function room_refresh(this)
    set_line(this, 3, titles and "Side" or "", 1, K.kGrey)
    set_line(this, 3, titles and "Ping" or "", 2, K.kGrey)
    local n = table.getn(players)
+   -- Captains (0.9.93): the host, and in versus the first player on the
+   -- other side; they make their side's galaxy moves.
+   local other_captain
+   for _, p in ipairs(players) do
+      if mode == "versus" and p.side ~= "host" and not other_captain then
+         other_captain = p.id
+      end
+   end
    for i = 1, K.kRoomRows do
       local p = players[i]
       local name, side, ping, side_color, ping_col = "", "", "", nil, nil
       if i == K.kRoomRows and n > K.kRoomRows then
          name = "and " .. (n - K.kRoomRows + 1) .. " more"
       elseif p then
-         name = safe_text(p.name, 24) .. ((i == 1) and "  (host)" or "")
+         name = safe_text(p.name, 24) .. ((i == 1) and "  (host, captain)" or
+                                          ((p.id == other_captain) and "  (captain)" or ""))
          if mode == "versus" then
             side = (p.side == "host") and "Host's side" or "Other side"
             side_color = K.kSideColor[p.side] or K.kSideColor.other
@@ -447,7 +473,8 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
       if hosting() then
          local s = settings()
          local msg = { kind = "room", mode = s.mode, started = room_started and true or nil,
-                       players = room_players_host(), max = s.players, timer = s.timer, afk = s.afk }
+                       players = room_players_host(), max = s.players, timer = s.timer, afk = s.afk,
+                       difficulty = (s.mode == "coop") and (s.difficulty or "normal") or nil }
          for _, p in ipairs(msg.players) do
             if p.id ~= GCT_NetSelf() then
                GCT_GcSend(p.id, msg)
@@ -529,6 +556,15 @@ local function opts_refresh(this)
    end
    set_label(this, "afk", "Idle time before passing the turn: " .. math.floor(s.afk / 60) .. " min")
    set_label(this, "timer", "Turn time limit: " .. (((s.timer or 0) > 0) and (s.timer .. " min") or "Off"))
+   -- Difficulty: co-op only. Custom rules: versus, or co-op set to Custom
+   -- (the difficulties have their own rules, so none to change then).
+   local diff = s.difficulty or "normal"
+   this.buttons.difficulty.hidden = s.mode ~= "coop"
+   set_label(this, "difficulty", "Difficulty: " .. (K.kDifficultyNames[diff] or diff))
+   this.buttons.rules.hidden = not (s.mode == "versus" or diff == "custom")
+   set_label(this, "rules", "Custom rules: " .. gct_rules_summary(s.rules))
+   set_line(this, 1, (s.mode == "coop") and (K.kDifficultyInfo[diff] or "") or
+                     "Versus: Custom rules set each side's tickets and units.")
    set_label(this, "open", "Open the game")
    set_title(this, opts_from_find and "No open game found: host one" or "Host online Galactic Conquest")
    relayout(this, opts_layout)
@@ -548,6 +584,8 @@ function gct_opts_step(this, dir)
       s.afk = next_in(K.kAfk, s.afk, dir < 0)
    elseif this.CurButton == "timer" then
       s.timer = next_in(K.kTimer, s.timer or 0, dir < 0)
+   elseif this.CurButton == "difficulty" then
+      s.difficulty = next_in(K.kDifficulties, s.difficulty or "normal", dir < 0)
    else
       return
    end
@@ -558,7 +596,7 @@ function gct_opts_step(this, dir)
    opts_refresh(this)
 end
 
-gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
+gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 1, {
    -- The player count: a slider below the buttons (when this game's
    -- scripts have sliders; a button otherwise would need the old layout).
    fnBuild = function(t)
@@ -606,6 +644,11 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
          s.afk = next_in(K.kAfk, s.afk)
       elseif this.CurButton == "timer" then
          s.timer = next_in(K.kTimer, s.timer or 0)
+      elseif this.CurButton == "difficulty" then
+         s.difficulty = next_in(K.kDifficulties, s.difficulty or "normal")
+      elseif this.CurButton == "rules" then
+         push(gct_mp_rules)
+         return
       elseif this.CurButton == "open" then
          -- Opened from Find Match and public: other players' Find Match can
          -- join it (and two such games become one).
@@ -616,12 +659,15 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
          GCT_KeepSet("host_settings", s)
          GCT_KeepSet("teams", nil)      -- a new game: no sides from an old one
          GCT_KeepSet("team_picks", nil)
+         GCT_KeepSet("last_stand_done", nil)
          room_started = nil
          room_note = ""
          GCT_KeepSet("join_code", (s.privacy == "code" and GCT_NetMakeCode) and GCT_NetMakeCode() or nil)
          gct_published = {}
          if GCT_NetHost(s.privacy, s.players) then
-            log("hosting: " .. s.mode .. ", " .. s.privacy .. ", up to " .. s.players .. " players")
+            log("hosting: " .. s.mode .. ", " .. s.privacy .. ", up to " .. s.players .. " players; " ..
+                ((s.mode == "coop" and (s.difficulty or "normal") ~= "custom") and ("difficulty " .. (s.difficulty or "normal"))
+                 or ("custom rules: " .. gct_rules_summary(s.rules))))
             if GCT_NetRememberGame and GCT_NetLobbyId() ~= "" then
                GCT_NetRememberGame(GCT_NetLobbyId(), safe_text(GCT_NetName(GCT_NetSelf()), 24), GCT_KeepGet("join_code"))
             end
@@ -639,7 +685,162 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
       opts_from_find = nil
       ScriptCB_PopScreen()
    end,
-})
+}, 0.52) -- higher than the other screens: up to seven buttons above the player slider
+
+-- ---- Custom rules (0.9.92) ---------------------------------------------------
+-- Each side's tickets and units in the field, as sliders (all the way left:
+-- the map's own). "Your side" is the host's; in co-op the other side is the
+-- AI's. The host applies them in battles (shell.lua, gct_battle_rules).
+K.kRuleRows = {
+   { id = "own_t", name = "Your tickets", tickets = true },
+   { id = "other_t", name = "Their tickets", tickets = true },
+   { id = "own_u", name = "Your units in the field" },
+   { id = "other_u", name = "Their units in the field" },
+}
+K.kTicketsMax, K.kUnitsMax = 1500, 48
+
+-- A slider's 0..1 as a value: the first 3% is "the map's own" (0).
+function gct_rule_value(row, x)
+   if x < 0.03 then
+      return 0
+   end
+   x = (x - 0.03) / 0.97
+   if row.tickets then
+      return 50 + math.floor(x * (K.kTicketsMax - 50) / 25 + 0.5) * 25
+   end
+   return 4 + math.floor(x * (K.kUnitsMax - 4) + 0.5)
+end
+
+function gct_rule_pos(row, v)
+   if not v or v <= 0 then
+      return 0
+   end
+   if row.tickets then
+      return 0.03 + 0.97 * (v - 50) / (K.kTicketsMax - 50)
+   end
+   return 0.03 + 0.97 * (v - 4) / (K.kUnitsMax - 4)
+end
+
+function gct_rules_summary(r)
+   if type(r) ~= "table" then
+      return "the maps' own"
+   end
+   if (tonumber(r.own_t) or 0) <= 0 and (tonumber(r.other_t) or 0) <= 0 and (tonumber(r.own_u) or 0) <= 0 and
+      (tonumber(r.other_u) or 0) <= 0 then
+      return "the maps' own"
+   end
+   return "changed" -- short: the button has little room (see kDifficultyNames)
+end
+
+K.rules_layout = new_layout("ifs.meta.title", { "reset", "done" })
+
+function gct_rules_refresh(this)
+   local s = settings()
+   local r = s.rules or {}
+   local coop = s.mode == "coop"
+   for i, row in ipairs(K.kRuleRows) do
+      local w = this["rrow" .. i]
+      if w then
+         local v = tonumber(r[row.id]) or 0
+         w.slider.thumbposn = gct_rule_pos(row, v)
+         HSlider_MoveThumb(w.slider)
+         local name = row.name
+         if coop then
+            name = string.gsub(name, "Their", "Enemy")
+         end
+         IFText_fnSetUString(w.name, U(name .. ": " .. ((v > 0) and tostring(v) or "map's own")))
+      end
+   end
+   set_label(this, "reset", "All back to the maps' own")
+   set_label(this, "done", "Done")
+   set_title(this, "Custom rules")
+   relayout(this, K.rules_layout)
+end
+
+function gct_rules_set(this, i, v)
+   local s = settings()
+   s.rules = s.rules or {}
+   s.rules[K.kRuleRows[i].id] = v
+   GCT_KeepSet("host_settings", s)
+   this.rsel = i
+   gct_rules_refresh(this)
+end
+
+gct_mp_rules = make_screen("gct_mp_rules", K.rules_layout, 0, {
+   fnBuild = function(t)
+      if not (NewHSlider and HSlider_MoveThumb) then
+         return
+      end
+      -- Only the containers themselves go in the screen's table: the game
+      -- makes every table in it into an interface element, and a plain list
+      -- of them (0.9.92's t.rrows) became text with no font, which crashed
+      -- the game when the screen was drawn.
+      for i = 1, table.getn(K.kRuleRows) do
+         local w = NewIFContainer({ ScreenRelativeX = 0.5, ScreenRelativeY = 0.22 + (i - 1) * 0.09 })
+         w.name = NewIFText({ font = "gamefont_small", textw = 300, texth = 22, x = -330, y = -11,
+                              halign = "left", valign = "vcenter", nocreatebackground = 1, string = "" })
+         w.slider = NewHSlider({ x = 120, y = 0, width = 260, height = 20,
+                                 texturebg = "slider_sound", texturefg = "slider_fg" })
+         w.slider.tag = "rule" .. i
+         t["rrow" .. i] = w
+      end
+   end,
+   -- Left and right change the last slider used, one step at a time.
+   Input_GeneralLeft = function(this)
+      gct_rules_step(this, -1)
+   end,
+   Input_GeneralRight = function(this)
+      gct_rules_step(this, 1)
+   end,
+   Enter = function(this, bFwd)
+      enter_screen(this, bFwd, K.rules_layout)
+      this.rsel = this.rsel or 1
+      gct_rules_refresh(this)
+   end,
+   Input_Accept = function(this)
+      -- A click or drag on a slider (this comes every frame while held).
+      for i = 1, table.getn(K.kRuleRows) do
+         local w = this["rrow" .. i]
+         if w and gMouseOverHorz == w.slider and w.slider.fHitX then
+            gct_rules_set(this, i, gct_rule_value(K.kRuleRows[i], w.slider.fHitX))
+            return
+         end
+      end
+      if not accept_ok(this) then
+         return
+      end
+      if this.CurButton == "reset" then
+         local s = settings()
+         s.rules = nil
+         GCT_KeepSet("host_settings", s)
+         gct_rules_refresh(this)
+      elseif this.CurButton == "done" then
+         ScriptCB_PopScreen()
+      end
+   end,
+   Input_Back = function(this)
+      ScriptCB_PopScreen()
+   end,
+}, 0.72)
+
+function gct_rules_step(this, dir)
+   local i = this.rsel or 1
+   local row = K.kRuleRows[i]
+   local v = tonumber((settings().rules or {})[row.id]) or 0
+   local step, lo, hi = 1, 4, K.kUnitsMax
+   if row.tickets then
+      step, lo, hi = 25, 50, K.kTicketsMax
+   end
+   if v <= 0 then
+      v = (dir > 0) and lo or 0
+   else
+      v = v + dir * step
+      if v < lo then
+         v = 0
+      end
+   end
+   gct_rules_set(this, i, math.min(hi, v))
+end
 
 local function friends_refresh(this)
    friend_list = GCT_NetFriendGames and GCT_NetFriendGames() or {}
@@ -1698,7 +1899,9 @@ function gct_on_gc_message(from, m)
          end
          gct_room = { mode = (m.mode == "versus") and "versus" or "coop", started = m.started and true or nil,
                       players = players, max = small(m.max, 2, 64), timer = small(m.timer, 0, 10),
-                      afk = small(m.afk, 10, 3600) }
+                      afk = small(m.afk, 10, 3600),
+                      -- Only a known name (shown in the waiting room).
+                      difficulty = K.kDifficultyNames[m.difficulty or ""] and m.difficulty or nil }
          room_note = ""
       end
       return

@@ -32,6 +32,7 @@
 //   InfiniteSprint=1   the stamina glitch for endless sprinting is blocked
 //   Speedpack=1        detpacks can no longer be thrown at glitched speeds
 //   VoteKick=1         no vote kicking (a crash exploit in public games)
+//   AIBoardGoto=1      AI soldiers walk to a vehicle's spot to get in (host)
 //
 // Alpha's versions of NameBug, SpawnJump, MapHang, NearbyPlayers,
 // UpdateSize, InfiniteSprint, Speedpack and VoteKick are for the GOG
@@ -487,6 +488,29 @@ void fix_nearby_players()
    apply_bytes(p, 1, "nearby players' moves (32 sent, not 5)");
 }
 
+// ---- AIBoardGoto ----
+// An AI soldier going to get in a hover tank or speeder bike follows it as a
+// moving target (UnitBoardAgent::EnterState, D UnitBoardAgent.cpp); in online
+// battles that walk never arrives for a vehicle nobody has driven yet (seen
+// in the log: soldiers 6 m away stuck "going" for 14 s). The other way the
+// same code has, a walk to the vehicle's spot that leaves the vehicle's own
+// obstacle out of the path, is used instead: the jump that picks it becomes
+// unconditional.
+void fix_ai_board_goto()
+{
+   static const uint8_t kStock[] = {0xE8, 0, 0, 0, 0, 0x85, 0xC0, 0x74, 0x61};
+   const uint8_t* at = game_ptr<const uint8_t*>(0x006621B1);
+   const bool stock = at[0] == 0xE8 && call_target(0x006621B1) == (uintptr_t)game_ptr<const uint8_t*>(0x00482000) &&
+                      memcmp(at + 5, kStock + 5, 4) == 0;
+   if (!stock) {
+      log_line("Fix OFF: AI boarding walk: the code was changed by another patch");
+      return;
+   }
+   static const uint8_t jmp = 0xEB;
+   if (write_code(game_ptr<uint8_t*>(0x006621B8), &jmp, 1))
+      log_line("Fix on:  AI boarding walk (AI soldiers walk to a vehicle's spot to get in)");
+}
+
 void fix_vote_kick()
 {
    // The vote reason read from a packet becomes 0, and the script's vote
@@ -818,6 +842,7 @@ void battle_fixes_install(const char* ini_path)
    if (fix_on(ini_path, "InfiniteSprint")) fix_infinite_sprint();
    if (fix_on(ini_path, "Speedpack")) fix_speedpack();
    if (fix_on(ini_path, "VoteKick")) fix_vote_kick();
+   if (fix_on(ini_path, "AIBoardGoto")) fix_ai_board_goto();
    g_role = Role::Player;
    if (fix_on(ini_path, "LateUpdates")) fix_late_updates();
    if (fix_on(ini_path, "DoorCorpse")) fix_door_corpse();

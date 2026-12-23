@@ -15,11 +15,22 @@ Play Galactic Conquest online with friends, in co-op or versus, on the Steam ver
 
 ## Install
 
-1. You need the **Steam** version of Star Wars Battlefront II (the "Classic" 2005 game).
-2. Download `swbf2-online-gc-<version>.zip` from [Releases](../../releases). Not the "Source code" files.
-3. Extract it into the game's GameData folder:
+You need the **Steam** version of Star Wars Battlefront II (the "Classic" 2005 game).
+
+**With the installer (easiest):**
+
+1. Download `swbf2-online-gc-<version>-setup.exe` from [Releases](../../releases).
+2. Run it. It finds the game's GameData folder in your Steam libraries by itself; click Browse only if it picked the wrong one.
+3. Start the game through Steam.
+
+Windows may warn that the installer is from an unknown publisher (it isn't signed). Click **More info**, then **Run anyway**.
+
+**By hand:**
+
+1. Download `swbf2-online-gc-<version>.zip` from [Releases](../../releases). Not the "Source code" files.
+2. Extract it into the game's GameData folder:
    `C:\Program Files (x86)\Steam\steamapps\common\Star Wars Battlefront II Classic\GameData`
-4. Start the game through Steam.
+3. Start the game through Steam.
 
 Everyone in a game needs the same version of the mod.
 
@@ -30,7 +41,7 @@ Everyone in a game needs the same version of the mod.
 
 ## Uninstall
 
-Delete `GameData\dsound.dll` and the `GameData\gct` folder.
+If you used the installer, uninstall "Online Galactic Conquest (Star Wars Battlefront II)" from Windows Settings > Apps. Otherwise delete `GameData\dsound.dll` and the `GameData\gct` folder.
 
 ## Known issues
 
@@ -64,6 +75,12 @@ powershell -ExecutionPolicy Bypass -File tools\package.ps1
 ```
 
 The playable zip ends up in `dist\`.
+
+## Thanks
+
+Huge thanks to the beta testers who played the mod over and over, found the bugs, and sent the logs: **stormy, peridia, snailcrusher, terminator, fiend, porkchop**, and everyone else who helped play test it up to this point.
+
+Code and libraries from other projects are credited in [CREDITS.md](CREDITS.md).
 
 ## About
 

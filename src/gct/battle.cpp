@@ -697,11 +697,14 @@ static void apply_named_teams()
 }
 
 static bool g_start_teams_on = true; // [Debug] StartTeams=0 in gct.ini (a test)
+static bool g_hover_orders = true;   // [Battle] AIVehicleOrders=0 in gct.ini turns them off
 
 void battle_start_teams_config(const char* ini_path)
 {
    g_start_teams_on = GetPrivateProfileIntA("Debug", "StartTeams", 1, ini_path) != 0;
    if (!g_start_teams_on) log_line("Debug: StartTeams=0 in gct.ini; battle start teams are left to the game");
+   g_hover_orders = GetPrivateProfileIntA("Battle", "AIVehicleOrders", 1, ini_path) != 0;
+   if (!g_hover_orders) log_line("Battle: AIVehicleOrders=0 in gct.ini; the host does not send AI soldiers to hover vehicles");
 }
 
 void battle_apply_start_team()
@@ -803,6 +806,154 @@ bool battle_player_spot(const char* name, float pos[3], int* team, float* axes)
    return unit && read_position(unit, pos, axes); // no unit: dead or not spawned yet
 }
 
+
+// ---- Hover vehicles for the AI (0.9.98) ---------------------------------
+// In the stock game's online battles the AI never take a hover tank or
+// speeder bike that nobody has touched since it spawned (Kashyyyk, Naboo,
+// Felucia, Mygeeto...; known since 2018, no fix anywhere). Once a player has
+// been in one, or it has moved, they use it. mission.lua puts a nearby AI
+// soldier in such a vehicle itself; this lists the hover vehicles for it.
+// VehicleManager's host list (D VehicleManager.cpp): ListPool of
+// {GameObject*, handle id}, 1200 entries.
+static constexpr uintptr_t kHostVehicles = 0x007EC3CC;   // ListPool<PblHandle<GameObject>,int>
+static constexpr uintptr_t kClientVehicles = 0x007EC3DC;
+static constexpr uintptr_t kVehicleList = 0x01EAFCF4;     // VehicleManager::sVehicles
+static constexpr uintptr_t kHoverVtable = 0x0079B960;     // EntityHover (EntityEx part)
+static constexpr uintptr_t kLuaPushLightUserdata = 0x0069BFE0;
+static bool g_vehicles_ready = false;
+using PushLightUserdata_t = void(__cdecl*)(lua_State*, void*);
+static PushLightUserdata_t g_push_light = nullptr;
+
+struct VehicleListPool {
+   struct Entry {
+      uint8_t* object;
+      uint32_t handle;
+   }* elements;
+   int length;
+   int peak;
+   int pool_size;
+};
+
+static constexpr uintptr_t kLuaGetCharacterVehicle = 0x0058FD50; // calls lua_pushlightuserdata
+
+static bool find_vehicle_list()
+{
+   const VehicleListPool* host = game_ptr<const VehicleListPool*>(kHostVehicles);
+   const VehicleListPool* client = game_ptr<const VehicleListPool*>(kClientVehicles);
+   const uintptr_t current = *game_ptr<const uintptr_t*>(kVehicleList);
+   // lua_pushlightuserdata: the game's GetCharacterVehicle calls it.
+   const bool push = code_calls(kLuaGetCharacterVehicle, kLuaPushLightUserdata, 96);
+   const bool sizes = host->pool_size == 1200 && client->pool_size == 1200;
+   const bool cur = current == 0 || current == (uintptr_t)host || current == (uintptr_t)client;
+   if (!push || !sizes || !cur) {
+      log_line("Battle hover vehicles: checks: light userdata call %s, list sizes %d/%d, current list %s",
+               push ? "found" : "not found", host->pool_size, client->pool_size, cur ? "matches" : "does not match");
+      return false;
+   }
+   g_push_light = game_ptr<PushLightUserdata_t>(kLuaPushLightUserdata);
+   return true;
+}
+
+// GCT_BattleHovers(): host only. A table of the hover vehicles (as the game's
+// own light userdata for them, as GetCharacterVehicle gives), or nil.
+int __cdecl GCT_BattleHovers(lua_State* L)
+{
+   if (!g_vehicles_ready || !g_hover_orders) return 0;
+   const VehicleListPool* host = game_ptr<const VehicleListPool*>(kHostVehicles);
+   int n = host->length;
+   if (n < 0 || n > host->pool_size || !host->elements) return 0;
+   const uintptr_t hover = game_ptr<uintptr_t>(kHoverVtable);
+   lua::newtable(L);
+   int k = 0;
+   for (int i = 0; i < n && k < 128; i++) {
+      uint8_t* o = host->elements[i].object;
+      if (!o || *(const uintptr_t*)o != hover) continue;
+      lua::pushnumber(L, (float)++k);
+      g_push_light(L, o);
+      lua::settable(L, -3);
+   }
+   return 1;
+}
+
+// GCT_BattleBoard(character, vehicle): host only. Tells an AI soldier to go
+// to the vehicle and get in, the way the game's squad command "get in" does
+// (AI::EVT_SC_GetIntoVehicle to its UnitController): the soldier runs to it
+// and boards. Returns true if the soldier took the order.
+static constexpr uintptr_t kSquadVehicleGetIn = 0x00650050;   // SquadCommands::VehicleGetIn
+static constexpr uintptr_t kVehicleManagerUpdate = 0x0066DF90;
+static constexpr uintptr_t kUnitControllerPtr = 0x00663120;   // UnitControllerPtr(Controllable*)
+static constexpr uintptr_t kUnitControllerSendEvent = 0x006640D0;
+static constexpr uintptr_t kEventInfoCtor = 0x0043EDF0;       // AI::EventInfo(EventType, GameObject*)
+static constexpr int kEvtGetIntoVehicle = 19;
+static constexpr uintptr_t kSoldierCanEnterVehicle = 0x004F09A0;   // EntitySoldier::CanEnterVehicle
+static constexpr uintptr_t kSoldierCanEnterVehicleInternal = 0x004F09C0;
+static bool g_can_enter_ready = false;
+using CanEnterVehicle_t = bool(__thiscall*)(void*, void*);
+static constexpr uintptr_t kLuaToUserdata = 0x0069C640;
+static bool g_board_ready = false;
+using ToUserdata_t = void*(__cdecl*)(lua_State*, int);
+using UnitControllerPtr_t = void*(__fastcall*)(void*); // takes the Controllable in ECX (seen in the exe)
+using SendEvent_t = int(__thiscall*)(void*, void*);
+using EventInfoCtor_t = void*(__thiscall*)(void*, int, void*);
+
+static bool find_board()
+{
+   const bool ptr = code_calls(kSquadVehicleGetIn, kUnitControllerPtr, 0x6D0);
+   const bool send = code_calls(kSquadVehicleGetIn, kUnitControllerSendEvent, 0x6D0);
+   const bool ctor = code_calls(kSquadVehicleGetIn, kEventInfoCtor, 0x6D0) ||
+                     code_calls(kVehicleManagerUpdate, kEventInfoCtor, 0x3F0);
+   // EntitySoldier::CanEnterVehicle is a virtual call everywhere; it is a
+   // few bytes that call or jump to CanEnterVehicleInternal.
+   {
+      const uint8_t* f = game_ptr<const uint8_t*>(kSoldierCanEnterVehicle);
+      const uintptr_t want = game_ptr<uintptr_t>(kSoldierCanEnterVehicleInternal);
+      g_can_enter_ready = false;
+      for (int i = 0; i + 5 <= 32 && !g_can_enter_ready; i++) {
+         if (f[i] != 0xE8 && f[i] != 0xE9) continue;
+         int32_t rel;
+         memcpy(&rel, f + i + 1, 4);
+         g_can_enter_ready = (uintptr_t)(f + i + 5) + (intptr_t)rel == want;
+      }
+   }
+   if (!(ptr && send && ctor))
+      log_line("Battle hover vehicles: get-in order checks: controller %s, send %s, order %s", ptr ? "found" : "not found",
+               send ? "found" : "not found", ctor ? "found" : "not found");
+   return ptr && send && ctor;
+}
+
+int __cdecl GCT_BattleBoard(lua_State* L)
+{
+   if (!g_board_ready || !g_vehicles_ready || !spot_check()) return 0;
+   const int index = (int)lua::tonumber(L, 1);
+   if (lua::type(L, 2) != 2) return 0; // light userdata, as GCT_BattleHovers gives
+   void* vehicle = game_ptr<ToUserdata_t>(kLuaToUserdata)(L, 2);
+   if (!vehicle || index < 0) return 0;
+   const uint8_t* characters = *game_ptr<const uint8_t* const*>(kCharacters);
+   const int limit = *game_ptr<const int*>(kCharacterLimit);
+   if (!characters || index >= limit) return 0;
+   int player = 0;
+   memcpy(&player, characters + (size_t)index * kCharacterSize + kCharacterPlayerId, 4);
+   if (player >= 0) return 0; // AI soldiers only
+   void* unit = nullptr;
+   memcpy(&unit, characters + (size_t)index * kCharacterSize + kCharacterUnit, sizeof(unit));
+   if (!unit) return 0;
+   void* ctrl = game_ptr<UnitControllerPtr_t>(kUnitControllerPtr)(unit);
+   if (!ctrl) return 0;
+   // The game's own "may this soldier get in" check (the boarding gives up
+   // at once when it says no): no order then.
+   int can_enter = -1;
+   if (g_can_enter_ready) {
+      // A virtual of Controllable: called on the soldier's Controllable part.
+      can_enter = game_ptr<CanEnterVehicle_t>(kSoldierCanEnterVehicle)(unit, vehicle) ? 1 : 0;
+   }
+   if (can_enter == 0) return 0;
+   alignas(16) uint8_t info[512] = {};
+   game_ptr<EventInfoCtor_t>(kEventInfoCtor)(info, kEvtGetIntoVehicle, vehicle);
+   const int handled = game_ptr<SendEvent_t>(kUnitControllerSendEvent)(ctrl, info);
+   lua::pushboolean(L, handled == 1 ? 1 : 0);
+   return 1;
+}
+
 bool battle_side_select_found()
 {
    return code_calls(addr::SpawnDisplay_AcceptSideSelect, addr::SpawnDisplay_GetTeamSelection, 64);
@@ -868,6 +1019,8 @@ bool battle_init()
          log_line("  %s code%s: %s", names[f], f == 1 ? " (from byte 64)" : "", hex);
       }
    }
+   g_vehicles_ready = find_vehicle_list();
+   g_board_ready = g_vehicles_ready && find_board();
    // The auto-turret pool is checked when a battle is joined (its name is
    // only there once the game has started up).
    return g_ready;
@@ -896,6 +1049,8 @@ void battle_register(lua_State* L)
    lua::set_global_function(L, "GCT_BattleHeroesOn", GCT_BattleHeroesOn);
    lua::set_global_function(L, "GCT_BattleRealResult", GCT_BattleRealResult);
    lua::set_global_function(L, "GCT_BattleForceResult", GCT_BattleForceResult);
+   lua::set_global_function(L, "GCT_BattleHovers", GCT_BattleHovers);
+   lua::set_global_function(L, "GCT_BattleBoard", GCT_BattleBoard);
 }
 
 bool battle_ignore_result()

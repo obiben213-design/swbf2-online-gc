@@ -7,7 +7,8 @@
 #
 #   powershell -ExecutionPolicy Bypass -File tools\package.ps1
 #
-# Output: dist\swbf2-online-gc-<version>.zip
+# Output: dist\swbf2-online-gc-<version>.zip, and with Inno Setup 6 installed
+# (winget install JRSoftware.InnoSetup) also dist\swbf2-online-gc-<version>-setup.exe
 
 param(
    [string]$Config = "Release"
@@ -40,7 +41,24 @@ if (Test-Path $built) { Copy-Item (Join-Path $built "*") $licenses }
 $zip = Join-Path $root "dist\swbf2-online-gc-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip
-Remove-Item $stage -Recurse -Force
-
 Write-Host "Created $zip"
 Write-Host "Extract it into the game's GameData folder."
+
+# The installer, from the same files.
+$iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+if (-not $iscc) {
+   foreach ($p in "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+                  "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") {
+      if (Test-Path $p) { $iscc = $p; break }
+   }
+}
+if ($iscc) {
+   $setup = Join-Path $root "dist\swbf2-online-gc-$version-setup.exe"
+   if (Test-Path $setup) { Remove-Item $setup -Force }
+   & $iscc /Q "/DAppVersion=$version" "/DStage=$stage" (Join-Path $root "installer\swbf2-online-gc.iss")
+   if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
+   Write-Host "Created $setup"
+} else {
+   Write-Host "Inno Setup 6 not found, so no installer was made (winget install JRSoftware.InnoSetup)."
+}
+Remove-Item $stage -Recurse -Force

@@ -387,6 +387,13 @@ if type(live) == "table" then
       hide_side_buttons(screen)
       local want = "team" .. my_team
       local cur = screen.CurButton
+      -- For the log: the side select still up long after loading (0.9.96).
+      if not side_picked and now() >= (gct_side_wait_note or 0) then
+         if gct_side_wait_note then
+            GCT_Log("battle: side select still open here, selected: " .. tostring(cur))
+         end
+         gct_side_wait_note = now() + 10
+      end
       -- Only off a hidden button (Auto or the other side, from the keyboard
       -- or a click just before they were hidden). Setting it every tick while
       -- the mouse was over nothing fought the mouse. The side the game reads
@@ -641,6 +648,188 @@ if type(live) == "table" then
    -- they saw "connection lost" (0.9.61: the host left 0.1 s after a
    -- player's surrender). A player whose connection dropped is out at once.
    local kOutGrace = 3 -- seconds
+   -- The host's difficulty or custom rules (shell.lua, gct_battle_rules), set
+   -- as the battle starts: each side's tickets (a number to have, or more on
+   -- top of the map's own) and how many units it has in the field. The host
+   -- runs the battle and the AI, so the game passes these on to the players.
+   function gct_apply_battle_rules()
+      local r = live.rules
+      if type(r) ~= "table" then
+         return
+      end
+      if not my_team then
+         GCT_Log("battle: " .. tostring(r.name) .. " rules not used: this machine's team on this map is not known")
+         return
+      end
+      local by_team = { [my_team] = r.own, [3 - my_team] = r.other }
+      for team = 1, 2 do
+         local side = by_team[team]
+         if type(side) == "table" then
+            local before = GetReinforcementCount and GetReinforcementCount(team)
+            if SetReinforcementCount and type(side.tickets) == "number" then
+               SetReinforcementCount(team, side.tickets)
+            elseif SetReinforcementCount and type(side.add) == "number" and type(before) == "number" and before >= 0 then
+               SetReinforcementCount(team, before + side.add)
+            end
+            if SetUnitCount and type(side.units) == "number" then
+               SetUnitCount(team, math.max(1, math.min(48, side.units)))
+            end
+            GCT_Log("battle: " .. tostring(r.name) .. " rules: team " .. team .. " (" ..
+                    ((team == my_team) and "the host's side" or "the other side") .. ") tickets " .. tostring(before) ..
+                    " -> " .. tostring(GetReinforcementCount and GetReinforcementCount(team)) .. ", units in the field " ..
+                    tostring(side.units or "the map's own"))
+         end
+      end
+   end
+
+   -- No more soldiers in the field than a side has tickets for (0.9.96),
+   -- and the players get the last of them. The host lets a side's AI
+   -- soldiers spawn only while it has fewer alive than its tickets, less
+   -- one ticket kept for each human player on that side; so a side never
+   -- has more soldiers fighting than it has tickets, and when its tickets
+   -- run low only the players can still come back.
+   gct_spawn_humans = nil -- battle team -> human players on it (worked out once)
+   gct_spawn_allowed = {} -- what AllowAISpawn was last set to, per team
+   gct_spawn_check_at = 0
+   function gct_ticket_spawn_cap()
+      if not (AllowAISpawn and GetReinforcementCount and GetNumTeamMembersAlive) then
+         return
+      end
+      if now() < gct_spawn_check_at then
+         return
+      end
+      gct_spawn_check_at = now() + 0.25
+      if not gct_spawn_humans then
+         gct_spawn_humans = { [1] = 0, [2] = 0 }
+         local players = 1 + table.getn(live.players or {}) -- the host and the players
+         if live.mode == "versus" and type(live.teams) == "table" and type(live.codes) == "table" and GetTeamFactionId then
+            local f1, f2 = GetTeamFactionId(1), GetTeamFactionId(2)
+            local seen_host = false
+            for peer, gc_team in pairs(live.teams) do
+               local id = side_ids[live.codes[gc_team]]
+               local team = (f1 == id and 1) or (f2 == id and 2) or nil
+               if team then
+                  gct_spawn_humans[team] = gct_spawn_humans[team] + 1
+               end
+               if peer == live.host then
+                  seen_host = true
+               end
+            end
+            if not seen_host and my_team then
+               gct_spawn_humans[my_team] = gct_spawn_humans[my_team] + 1
+            end
+         elseif my_team then
+            gct_spawn_humans[my_team] = players
+         end
+         GCT_Log("battle: soldiers capped by tickets; players kept the last tickets (team 1: " ..
+                 gct_spawn_humans[1] .. ", team 2: " .. gct_spawn_humans[2] .. ")")
+      end
+      for team = 1, 2 do
+         local tickets = GetReinforcementCount(team)
+         if type(tickets) == "number" and tickets >= 0 then
+            local alive = GetNumTeamMembersAlive(team) or 0
+            local allow = alive < tickets - (gct_spawn_humans[team] or 0)
+            if gct_spawn_allowed[team] ~= allow then
+               gct_spawn_allowed[team] = allow
+               AllowAISpawn(team, allow)
+               -- Logged at most every 10 s a team (it can switch with every death).
+               gct_spawn_logged = gct_spawn_logged or {}
+               if now() - (gct_spawn_logged[team] or -100) >= 10 then
+                  gct_spawn_logged[team] = now()
+                  GCT_Log("battle: team " .. team .. " AI soldiers " .. (allow and "spawn again" or "held back") ..
+                          " (" .. alive .. " alive, " .. tickets .. " tickets)")
+               end
+            end
+         end
+      end
+   end
+
+   -- Hover tanks and speeder bikes for the AI (0.9.98 on). With the host's
+   -- "AI boarding walk" fix (battle_fixes.cpp) soldiers can reach these
+   -- vehicles; on top of that the host sends the
+   -- nearest AI soldier (within 50 m, of the vehicle's side or any side for
+   -- a vehicle of no side) to an empty hover vehicle that has sat still for
+   -- 8 s, with the game's own "get in" order; another is sent if it is still
+   -- empty 15 s later. AIVehicleOrders=0 under [Battle] in gct.ini turns
+   -- this off (GCT_BattleHovers gives nothing then).
+   gct_hover_seen = {} -- vehicle -> { x, z, since = time it has sat still from }
+   gct_hover_sent = {} -- vehicle -> { who = character, at = time }
+   gct_hover_check_at = 0
+   function gct_tend_hovers()
+      if not (GCT_BattleHovers and GCT_BattleBoard and GetWorldPosition and GetTeamSize and GetTeamMember
+              and GetCharacterUnit and GetCharacterVehicle and IsObjectAlive and GetObjectTeam) then
+         return
+      end
+      if now() < gct_hover_check_at then
+         return
+      end
+      gct_hover_check_at = now() + 1
+      local hovers = GCT_BattleHovers()
+      if type(hovers) ~= "table" or table.getn(hovers) == 0 then
+         return
+      end
+      if not gct_hover_noted then
+         gct_hover_noted = true
+         GCT_Log("battle: AI vehicle orders on: " .. table.getn(hovers) .. " hover vehicle(s)")
+      end
+      -- Occupied vehicles, and AI soldiers on foot not already sent.
+      local busy, ai, going = {}, {}, {}
+      for _, sent in pairs(gct_hover_sent) do
+         going[sent.who] = true
+      end
+      for team = 1, 2 do
+         for i = 0, (GetTeamSize(team) or 0) - 1 do
+            local who = GetTeamMember(team, i)
+            if who then
+               local in_vehicle = GetCharacterVehicle(who)
+               if in_vehicle then
+                  busy[in_vehicle] = true
+               else
+                  local unit = GetCharacterUnit(who)
+                  if unit and IsObjectAlive(unit) then
+                     local x, y, z = GetWorldPosition(unit)
+                     if x and not (IsCharacterHuman and IsCharacterHuman(who)) and not going[who] then
+                        table.insert(ai, { who = who, team = team, x = x, z = z })
+                     end
+                  end
+               end
+            end
+         end
+      end
+      local seen, sent = {}, {}
+      for _, v in ipairs(hovers) do
+         local x, y, z = GetWorldPosition(v)
+         if x and IsObjectAlive(v) and not busy[v] then
+            local was = gct_hover_seen[v]
+            if not was or math.abs(was.x - x) > 0.5 or math.abs(was.z - z) > 0.5 then
+               was = { x = x, z = z, since = now() }
+            end
+            seen[v] = was
+            local pending = gct_hover_sent[v]
+            if pending and now() - pending.at < 15 then
+               sent[v] = pending
+            elseif now() - was.since >= 8 then
+               local vteam = GetObjectTeam(v) or 0
+               local best, best_d
+               for _, s in ipairs(ai) do
+                  if (vteam == 0 or vteam == s.team) and not going[s.who] then
+                     local d = (s.x - x) * (s.x - x) + (s.z - z) * (s.z - z)
+                     if d <= 2500 and (not best_d or d < best_d) then
+                        best, best_d = s, d
+                     end
+                  end
+               end
+               if best and GCT_BattleBoard(best.who, v) then
+                  going[best.who] = true -- one vehicle per soldier
+                  sent[v] = { who = best.who, at = now() }
+               end
+            end
+         end
+      end
+      gct_hover_seen = seen
+      gct_hover_sent = sent
+   end
+
    local function all_out()
       for _, peer in ipairs(live.players or {}) do
          local at = out[peer] or gone_at[peer]
@@ -829,6 +1018,10 @@ if type(live) == "table" then
       if begun then
          tend_ai_leaders()
          tend_human_leaders()
+         if GCT_NetIsHost() then
+            gct_ticket_spawn_cap()
+            gct_tend_hovers()
+         end
       end
       for team, _ in pairs(no_leader) do
          GCT_BattleBlockHero(team)
@@ -853,6 +1046,7 @@ if type(live) == "table" then
             if live.mode == "versus" and GCT_BattlePlayerTeamsCheck then
                GCT_BattlePlayerTeamsCheck() -- logs anyone whose side could not be set
             end
+            gct_apply_battle_rules()
          elseif not all_in_at and now() - started > kWaitSeconds then
             -- A battle never starts without everyone: it is called off and
             -- the galaxy goes back to the attack.

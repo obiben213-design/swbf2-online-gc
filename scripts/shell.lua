@@ -118,6 +118,7 @@ local kOnlineKeys = {
    "turn", "turn_start", "seats", "teams", "team_picks", "even_side", "battle_live",
    "battle_soon", "battle_left", "battle_side", "bscreen", "host_left_battle",
    "need_ready", "net_changes", "delta_seq", "takeover_from", "host_cards", "cards_host", "gc_victory", "turn_clock", "mouse_prefs",
+   "last_stand_done",
 }
 function gct_clear_online_state(why)
    for i = 1, table.getn(kOnlineKeys) do
@@ -159,6 +160,30 @@ function gct_note_my_side(was, t)
    local names = { rep = "the Republic", cis = "the CIS", all = "the Rebels", imp = "the Empire" }
    local code = ifs_freeform_main and ifs_freeform_main.teamCode and ifs_freeform_main.teamCode[mine]
    gct_chat_note("You play " .. (names[code] or ("team " .. mine)) .. ".")
+end
+
+-- Says in the chat who captains this player's side (0.9.93): when the
+-- galaxy starts, and when it changes (the idle rule passing it on). The
+-- captain makes the side's galaxy moves: the host in co-op; in versus the
+-- host for its side and the first player to join the other side.
+function gct_note_captain(was, t)
+   local me = GCT_NetSelf()
+   local team = t and type(t.teams) == "table" and t.teams[me]
+   local cap = team and type(t.leaders) == "table" and t.leaders[team]
+   if not cap or cap == "" or not gct_chat_note then
+      return
+   end
+   local before = was and type(was.teams) == "table" and was.teams[me] == team and type(was.leaders) == "table" and
+                  was.leaders[team]
+   if before == cap then
+      return
+   end
+   if cap == me then
+      gct_chat_note("You are your side's captain: you make its galaxy moves.")
+   else
+      local name = (type(t.names) == "table" and t.names[cap]) or (GCT_NetName and GCT_NetName(cap)) or "?"
+      gct_chat_note(tostring(name) .. " is your side's captain: they make its galaxy moves.")
+   end
 end
 
 -- True when this machine is in an online campaign.
@@ -282,6 +307,54 @@ local function host_team()
    return m.playerTeam or 1
 end
 
+-- ===========================================================================
+-- Difficulty and custom battle rules (0.9.92), chosen by the host when it
+-- opens the game (online.lua). Co-op has four difficulties, which only make
+-- the AI's side harder:
+--   Normal      the game's own tickets and units
+--   Hard        the AI side gets 75 more tickets and 24 units in the field
+--   Commando    150 more tickets and 32 units in the field
+--   Last Stand  as Commando, and the players start with a single planet
+-- or Custom, and versus always: the host sets each side's tickets and units
+-- in the field (up to 48 a side) itself; 0 keeps the map's own. "own" is the
+-- host's side, "other" the other side (in co-op, the AI's). The host applies
+-- them when a battle starts (mission.lua), as it runs the battle and the AI.
+-- ===========================================================================
+-- A global, not a local: this chunk is at Lua 5.0's limit of 100 locals
+-- (0.9.92 went over it and the whole file stopped loading).
+gct_kDifficulty = {
+   hard = { add = 75, units = 24 },
+   commando = { add = 150, units = 32 },
+   laststand = { add = 150, units = 32 },
+}
+
+function gct_battle_rules()
+   local diff = host_setting("difficulty") or "normal"
+   if game_mode() == "coop" and diff ~= "custom" then
+      local d = gct_kDifficulty[diff]
+      if not d then
+         return nil
+      end
+      return { name = diff, other = { add = d.add, units = d.units } }
+   end
+   local r = host_setting("rules")
+   if type(r) ~= "table" then
+      return nil
+   end
+   local function side(t, u)
+      t, u = tonumber(t) or 0, tonumber(u) or 0
+      if t <= 0 and u <= 0 then
+         return nil
+      end
+      return { tickets = (t > 0) and math.min(5000, t) or nil, units = (u > 0) and math.min(48, u) or nil }
+   end
+   local own, other = side(r.own_t, r.own_u), side(r.other_t, r.other_u)
+   if not own and not other then
+      return nil
+   end
+   return { name = "custom", own = own, other = other }
+end
+
 -- Gives every seat a team: co-op all on the host's team; versus the other
 -- team first, then whichever team is smaller.
 local function assign_teams(seats)
@@ -357,7 +430,9 @@ local function make_turn(turn_no, team)
 end
 
 local function broadcast_turn(t)
+   local was = turn_state()
    GCT_KeepSet("turn", t)
+   gct_note_captain(was ~= t and was or nil, t)
    GCT_GcSend("all", t)
    gct_active_since = now()
    gct_afk_warned = nil
@@ -1451,6 +1526,7 @@ function gct_on_gc_message(from, m)
       gct_waiting_for_host = nil
       GCT_KeepSet("turn", m)
       gct_note_my_side(was, m)
+      gct_note_captain(was, m)
       GCT_BattleIgnoreResult(true) -- battle results come in the host's galaxy
       if m.actor == GCT_NetSelf() and not (was and was.actor == GCT_NetSelf()) then
          -- Our turn starts: proposals count from the galaxy as it is now.
@@ -2052,7 +2128,8 @@ local function battle_host_tick()
          end
          GCT_KeepSet("battle_live", { host = GCT_NetSelf(), players = players, teams = t.teams, mode = t.mode,
                                       host_team = t.teams and t.teams[GCT_NetSelf()], msg = msg,
-                                      codes = ifs_freeform_main.teamCode, voice = msg.voice })
+                                      codes = ifs_freeform_main.teamCode, voice = msg.voice,
+                                      rules = gct_battle_rules() })
          battle_log("session ready, players told to join")
          battle.ready = {}
          battle_step("wait")
@@ -3404,14 +3481,14 @@ end
 
 -- Lock every input handler of the GC screens except Input_Start (the pause
 -- menu) and mouse movement (hover and edge scrolling only look around).
-local locked_screens = {
+gct_locked_screens = { -- a global: this chunk is at Lua 5.0's limit of 100 locals
    "ifs_freeform_fleet", "ifs_freeform_purchase_unit", "ifs_freeform_purchase_tech",
    "ifs_freeform_battle", "ifs_freeform_battle_mode", "ifs_freeform_battle_card",
    "ifs_freeform_result", "ifs_freeform_summary", "ifs_freeform_focus",
    "ifs_freeform_cheat", "ifs_freeform_end", "ifs_freeform_ai",
 }
-for i = 1, table.getn(locked_screens) do
-   local screen = _G[locked_screens[i]]
+for i = 1, table.getn(gct_locked_screens) do
+   local screen = _G[gct_locked_screens[i]]
    if screen then
       local names = {}
       for name, f in pairs(screen) do
@@ -3420,7 +3497,7 @@ for i = 1, table.getn(locked_screens) do
          end
       end
       for j = 1, table.getn(names) do
-         local screen_name, input_name = locked_screens[i], names[j]
+         local screen_name, input_name = gct_locked_screens[i], names[j]
          wrap(screen, names[j], function(original)
             return function(a, b, c, d)
                if not gct_may_act() then
@@ -3502,17 +3579,17 @@ end
 
 function gct_update_controls()
    local show = gct_may_act()
-   for i = 1, table.getn(locked_screens) do
-      set_controls(locked_screens[i], _G[locked_screens[i]], show)
+   for i = 1, table.getn(gct_locked_screens) do
+      set_controls(gct_locked_screens[i], _G[gct_locked_screens[i]], show)
    end
 end
 
 -- A screen sets its own buttons when it opens, so check again after that.
-for i = 1, table.getn(locked_screens) do
-   wrap(_G[locked_screens[i]], "Enter", function(original)
+for i = 1, table.getn(gct_locked_screens) do
+   wrap(_G[gct_locked_screens[i]], "Enter", function(original)
       return function(self, a, b)
          -- Put back what was hidden so the screen starts from its own state.
-         set_controls(locked_screens[i], self, true)
+         set_controls(gct_locked_screens[i], self, true)
          local r = original(self, a, b)
          if turn_state() then
             gct_update_controls()
@@ -3716,9 +3793,9 @@ function gct_turn_label(elem)
    elseif t.actor ~= "" then
       local text
       if t.actor == GCT_NetSelf() and not gct_waiting_for_host then
-         text = "Your turn"
+         text = "Your turn (captain)"
       else
-         text = clean_name(t.names and t.names[t.actor]) .. "'s turn"
+         text = "Captain " .. clean_name(t.names and t.names[t.actor]) .. "'s turn"
       end
       if t.warn == t.actor then
          text = text .. " (idle)"
@@ -3756,6 +3833,55 @@ wrap(ifs_freeform_main, "NextTurn", function(original)
    end
 end)
 
+-- Last Stand (co-op difficulty, 0.9.92): when a new galaxy first opens, the
+-- players' side keeps a single planet, the one with their fleet if one has
+-- it; the rest of their planets go to the AI side, and their fleets there
+-- are removed. Once per game (kept, so the galaxy opening again after a
+-- battle or a load does not do it again).
+function gct_last_stand(main)
+   if game_mode() ~= "coop" or host_setting("difficulty") ~= "laststand" or GCT_KeepGet("last_stand_done") then
+      return
+   end
+   if (main.turnNumber or 1) > 1 or type(main.planetTeam) ~= "table" then
+      return
+   end
+   GCT_KeepSet("last_stand_done", true)
+   local us = host_team()
+   local ai = 3 - us
+   local planets, keep = {}, nil
+   for p, team in pairs(main.planetTeam) do
+      if team == us then
+         table.insert(planets, p)
+      end
+   end
+   table.sort(planets) -- the same choice every time for the same galaxy
+   for _, p in ipairs(planets) do
+      local f = main.planetFleet and main.planetFleet[p]
+      if not keep and (f == us or f == 0) then
+         keep = p
+      end
+   end
+   keep = keep or planets[1]
+   if not keep then
+      return
+   end
+   for _, p in ipairs(planets) do
+      if p ~= keep then
+         main.planetTeam[p] = ai
+         local f = main.planetFleet and main.planetFleet[p]
+         if (f == us or f == 0) and main.DestroyFleet then
+            main:DestroyFleet(us, p)
+         end
+      end
+   end
+   local f = main.planetFleet and main.planetFleet[keep]
+   if not (f == us or f == 0) and main.CreateFleet then
+      main:CreateFleet(us, keep)
+   end
+   GCT_Log("Last Stand: the players keep " .. tostring(keep) .. "; " .. (table.getn(planets) - 1) ..
+           " planet(s) went to the AI")
+end
+
 -- The host starts the turn order when Galactic Conquest opens, and sends the
 -- galaxy every time it opens (for example after a battle).
 wrap(ifs_freeform_main, "Enter", function(original)
@@ -3769,6 +3895,7 @@ wrap(ifs_freeform_main, "Enter", function(original)
          return -- back from a battle: the galaxy goes out once, from after_battle
       end
       gct_versus_controllers()
+      gct_last_stand(self)
       local t = make_turn(self.turnNumber or 1, self.playerTeam)
       remember_turn_start()
       broadcast_turn(t)
