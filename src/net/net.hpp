@@ -85,7 +85,7 @@ void net_set_voice_relay(bool on);
 // The last round trip to a joined peer in milliseconds, or -1 (not measured).
 int net_ping_ms(PeerId peer);
 // The next game hosted: Steam lobby type (2 public, 1 friends only) and the
-// player limit (host included, 2..16).
+// player limit (host included, 2..64).
 void net_set_host_options(int lobby_type, int max_players);
 // Friends playing this game who are in a lobby (Steam only): display name
 // and lobby ID.

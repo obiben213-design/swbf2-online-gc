@@ -35,7 +35,7 @@ uintptr_t g_name_field = 0;    // relocated address of netPlayers[0].name
 
 // Versus: each player's side, by the name the game gives them in a battle.
 struct NamedTeam { char name[32]; int team; bool seen; };
-NamedTeam g_named[16];
+NamedTeam g_named[64];
 int g_named_count = 0;
 
 // MemoryPool layout (D RedMemoryPool.h): a list node, then char mLabel[32],
@@ -475,7 +475,7 @@ int __cdecl GCT_BattlePlayerTeam(lua_State* L)
       g_named_count = 0;
       return 0;
    }
-   if ((team != 1 && team != 2) || g_named_count >= 16) return 0;
+   if ((team != 1 && team != 2) || g_named_count >= 64) return 0;
    char* end = nullptr;
    const unsigned long long v = strtoull(id, &end, 10);
    if (!end || *end || !v) return 0;

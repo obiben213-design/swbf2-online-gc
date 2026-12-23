@@ -59,6 +59,9 @@ struct Peer {
    // Voice is a few kilobytes a second; more than this is dropped, so a
    // broken or hostile player cannot flood the others through the host.
    Bucket voice_bytes{32.0 * 1024, 16.0 * 1024};
+   // A player hears everyone through the host, so the host's connection
+   // carries several voices at once (0.9.70: about 4 KB a second each).
+   Bucket voice_from_host{128.0 * 1024, 96.0 * 1024};
    uint64_t last_ping_us = 0; // when the last ping went out
    uint32_t test_expected = 1;
    uint32_t test_count = 0;
@@ -142,7 +145,8 @@ void handle_voice(PeerId id, Peer& p, const wire::Message& m)
    if (!p.hello_done) return;
    if (m.header.seq <= p.voice_in) return; // late: a newer piece already came
    p.voice_in = m.header.seq;
-   if (!p.voice_bytes.take((double)m.voice.size())) return;
+   Bucket& budget = g_transport->is_host() ? p.voice_bytes : p.voice_from_host;
+   if (!budget.take((double)m.voice.size())) return;
    const uint8_t* data = (const uint8_t*)m.voice.data();
    if (g_transport->is_host()) {
       if (m.voice_speaker != 0) return; // a player says nothing about who is talking
@@ -525,7 +529,7 @@ void net_set_host_options(int lobby_type, int max_players)
 {
    g_settings.lobby_type = lobby_type == 2 ? 2 : 1;
    if (max_players < 2) max_players = 2;
-   if (max_players > 16) max_players = 16;
+   if (max_players > 64) max_players = 64;
    g_settings.max_players = max_players;
 }
 

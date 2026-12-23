@@ -695,6 +695,12 @@ if type(live) == "table" then
       end
    end
 
+   -- The host's voice distances for this map (C checks the numbers).
+   if type(live.voice) == "table" and GCT_VoiceSetBattleDistances then
+      GCT_VoiceSetBattleDistances(tonumber(live.voice.full) or 2, tonumber(live.voice.range) or 40,
+                                  live.voice.walls == true)
+   end
+
    -- Voice chat in the battle's pause menu. Its Friends and Recent buttons
    -- (unused on PC in these battles) become "Voice chat: On/Off" and "All
    -- voices: N%" (each press a step louder, round to muted). Existing buttons
@@ -737,6 +743,13 @@ if type(live) == "table" then
       local stock_accept = ifs_pausemenu.Input_Accept
       ifs_pausemenu.Input_Accept = function(this, a, b)
          if this.CurButton == "friends" or this.CurButton == "recent" then
+            -- A held mouse button repeats this every frame: act on the press.
+            local t = now()
+            local held = this.gct_accept_t and t - this.gct_accept_t < 0.2
+            this.gct_accept_t = t
+            if held then
+               return
+            end
             if ifelm_shellscreen_fnPlaySound then
                ifelm_shellscreen_fnPlaySound(this.acceptSound)
             end

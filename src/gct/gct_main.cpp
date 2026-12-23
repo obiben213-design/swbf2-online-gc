@@ -222,7 +222,7 @@ extern "C" __declspec(dllexport) BOOL __cdecl GCT_Init(uintptr_t exe_base, const
       net.local_port = (uint16_t)GetPrivateProfileIntA("Net", "LocalPort", 47100, ini_path);
       net.max_players = (int)GetPrivateProfileIntA("Net", "MaxPlayers", 4, ini_path);
       if (net.max_players < 2) net.max_players = 2;
-      if (net.max_players > 16) net.max_players = 16;
+      if (net.max_players > 64) net.max_players = 64;
       net_configure(net);
       lua_bridge_init(gct_dir, ini_path);
       gc_sync_init(ini_path);

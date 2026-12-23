@@ -1352,7 +1352,7 @@ local function valid_turn(m)
       return false
    end
    local n = table.getn(m.seats)
-   if n < 1 or n > 16 then
+   if n < 1 or n > 64 then
       return false
    end
    for i = 1, n do
@@ -1561,6 +1561,88 @@ local function battle_call_off(why)
    gct_host_cancel_attack()
 end
 
+-- Player: while the mod joins the host's battle through the game's own server
+-- browser, the browser is covered: its list, buttons and filters are hidden,
+-- "Joining the host's battle..." shows instead, and it takes no input (keys,
+-- mouse, or Cancel on the game's busy popup). The mod does the join itself.
+function gct_join_cover(on)
+   local s = ifs_mp_sessionlist
+   if type(s) ~= "table" or not IFObj_fnSetVis or not IFObj_fnGetVis then
+      return
+   end
+   if on and not s.gct_cover and NewIFContainer and NewIFText and AddIFObjContainer then
+      local box = NewIFContainer({ ScreenRelativeX = 0.5, ScreenRelativeY = 0.4 })
+      box.text = NewIFText({ font = "gamefont_large", textw = 600, texth = 40, x = -300, y = -20,
+                             halign = "hcenter", valign = "vcenter", nocreatebackground = 1,
+                             string = "" })
+      s.gct_cover = box
+      AddIFObjContainer(box, "ifs_mp_sessionlist.gct_cover")
+      IFText_fnSetUString(box.text, ScriptCB_tounicode("Joining the host's battle..."))
+      IFObj_fnSetVis(box, nil)
+   end
+   if on then
+      s.gct_hid = s.gct_hid or {}
+      for k, v in pairs(s) do
+         if type(v) == "table" and v.cp and k ~= "gct_cover" and IFObj_fnGetVis(v) then
+            IFObj_fnSetVis(v, nil)
+            s.gct_hid[k] = true
+         end
+      end
+      if s.gct_cover then
+         IFObj_fnSetVis(s.gct_cover, 1)
+      end
+      if type(Popup_Busy) == "table" then
+         Popup_Busy.bNoCancel = 1
+         Popup_Busy.gct_cover = true
+         if type(Popup_Busy.buttons) == "table" then
+            IFObj_fnSetVis(Popup_Busy.buttons, nil)
+         end
+      end
+   elseif s.gct_hid then
+      for k, _ in pairs(s.gct_hid) do
+         if type(s[k]) == "table" then
+            IFObj_fnSetVis(s[k], 1)
+         end
+      end
+      s.gct_hid = nil
+      if s.gct_cover then
+         IFObj_fnSetVis(s.gct_cover, nil)
+      end
+      if type(Popup_Busy) == "table" and Popup_Busy.gct_cover then
+         Popup_Busy.gct_cover = nil
+         Popup_Busy.bNoCancel = nil
+      end
+   end
+end
+
+-- The browser's own input does nothing while it is covered; its Update
+-- covers again whatever the browser showed this frame.
+if type(ifs_mp_sessionlist) == "table" and not ifs_mp_sessionlist.gct_wrapped then
+   ifs_mp_sessionlist.gct_wrapped = true
+   for _, name in ipairs({ "Input_Accept", "Input_Back", "Input_KeyDown", "Input_GeneralUp", "Input_GeneralDown",
+                           "Input_GeneralLeft", "Input_GeneralRight", "Input_LTrigger", "Input_RTrigger",
+                           "Input_Misc", "Input_Misc2" }) do
+      local stock = ifs_mp_sessionlist[name]
+      if type(stock) == "function" then
+         ifs_mp_sessionlist[name] = function(this, a, b, c)
+            if gct_browser_open then
+               return
+            end
+            return stock(this, a, b, c)
+         end
+      end
+   end
+   if type(ifs_mp_sessionlist.Update) == "function" then
+      local stock_update = ifs_mp_sessionlist.Update
+      ifs_mp_sessionlist.Update = function(this, dt)
+         stock_update(this, dt)
+         if gct_browser_open then
+            gct_join_cover(true)
+         end
+      end
+   end
+end
+
 -- Player: closes the game's own server browser and lobby screens if the mod
 -- opened them, back to the galaxy.
 function gct_battle_close_browser()
@@ -1568,6 +1650,7 @@ function gct_battle_close_browser()
       return
    end
    gct_browser_open = nil
+   gct_join_cover(false)
    if Popup_Busy and Popup_Busy.fnActivate then
       Popup_Busy:fnActivate(nil)
    end
@@ -1796,6 +1879,16 @@ local function host_create_game(map, pass)
       -- The player counts (iNumPlayers, iMaxPlayers) stay the game's own. An
       -- older MPGC hid its games by listing 0 players, and the server list
       -- froze every game that read such an entry.
+      -- Room in the battle for every player in the galaxy, if the game's own
+      -- count is lower (games of more than its usual 26).
+      local t = turn_state()
+      local n = t and type(t.seats) == "table" and table.getn(t.seats) or 0
+      if n > 0 and type(prefs.iNumPlayers) == "number" and prefs.iNumPlayers < n then
+         prefs.iNumPlayers = math.min(64, n)
+      end
+      if n > 0 and type(prefs.iMaxPlayers) == "number" and prefs.iMaxPlayers < n then
+         prefs.iMaxPlayers = math.min(64, n)
+      end
       prefs.PasswordStr = pass
       -- Public (listed in the server browser, behind the password). A private
       -- session never connected a player over the internet, while the same
@@ -1945,6 +2038,11 @@ local function battle_host_tick()
          local t = turn_state()
          local msg = { kind = "battle", session = id, pass = battle.pass, mode = t.mode,
                        setup = last_mission_setup, bonus = ifs_freeform_main.activeBonus }
+         -- Voice distances for this map, the same for everyone.
+         if GCT_VoiceMapDistances then
+            local full, range, walls = GCT_VoiceMapDistances(tostring(battle.map))
+            msg.voice = { full = full, range = range, walls = walls and true or false }
+         end
          local players = {}
          for _, peer in ipairs(t.seats) do
             if peer ~= GCT_NetSelf() then
@@ -1954,7 +2052,7 @@ local function battle_host_tick()
          end
          GCT_KeepSet("battle_live", { host = GCT_NetSelf(), players = players, teams = t.teams, mode = t.mode,
                                       host_team = t.teams and t.teams[GCT_NetSelf()], msg = msg,
-                                      codes = ifs_freeform_main.teamCode })
+                                      codes = ifs_freeform_main.teamCode, voice = msg.voice })
          battle_log("session ready, players told to join")
          battle.ready = {}
          battle_step("wait")
@@ -2165,11 +2263,13 @@ local function battle_join_tick()
       battle_release_controller()
       gct_browser_open = true
       ScriptCB_PushScreen("ifs_mp_sessionlist")
+      gct_join_cover(true)
       battle.list_name = battle_session_name(battle.pass)
       battle.list_since = now()
       battle_log("opened the server browser; looking for " .. battle.list_name)
       battle_step("browser")
    elseif battle.step == "browser" then
+      gct_join_cover(true) -- also after the game's popups show their Cancel
       -- The browser screen updates its own list; find the battle in it and
       -- join it with the browser's own join (its popup, then its lobby).
       if not battle.told or now() - battle.told >= 2 then
@@ -2216,6 +2316,7 @@ local function battle_join_tick()
          end
       end
    elseif battle.step == "browser_join" then
+      gct_join_cover(true) -- also after the game's popups show their Cancel
       -- The browser's join popup connects, then opens the game's own lobby
       -- screen, which loads the battle when the host starts it.
       ScriptCB_SetGameRules("metagame")
@@ -2333,9 +2434,13 @@ function gct_battle_message(from, m)
       battle = { role = "join", session = m.session, pass = m.pass,
                  setup = clean_setup(m.setup, 4, { n = 400 }), bonus = clean_bonus(m.bonus) }
       local t = turn_state()
+      local voice = nil
+      if type(m.voice) == "table" and type(m.voice.full) == "number" and type(m.voice.range) == "number" then
+         voice = { full = m.voice.full, range = m.voice.range, walls = m.voice.walls == true } -- checked again where it is used
+      end
       GCT_KeepSet("battle_live", { host = from, mode = t and t.mode, teams = t and t.teams,
                                    codes = ifs_freeform_main and ifs_freeform_main.teamCode,
-                                   bonus = battle.bonus })
+                                   bonus = battle.bonus, voice = voice })
       gct_mirror_end()
       battle_log("joining the host's battle")
       local p = battle_pre
@@ -3430,11 +3535,9 @@ wrap(ifs_freeform_menu, "Input_Accept", function(original)
             ifelm_shellscreen_fnPlaySound(self.acceptSound)
          end
          GCT_Log("Galactic Conquest menu: voice chat")
-         if ifs_movietrans_PushScreen then
-            ifs_movietrans_PushScreen(gct_mp_voice)
-         else
-            ScriptCB_PushScreen("gct_mp_voice")
-         end
+         -- A plain push: the menus' movie transition screen stayed under the
+         -- voice screen here and put it straight back on Esc.
+         ScriptCB_PushScreen("gct_mp_voice")
          return
       end
       return original(self, a, b)

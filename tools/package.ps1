@@ -2,6 +2,8 @@
 #   dsound.dll
 #   gct\gct.dll
 #   gct\scripts\*.lua
+#   gct\licenses\*  (CREDITS.md, and Opus's and RNNoise's licenses, which
+#                    must come with the built gct.dll)
 #
 #   powershell -ExecutionPolicy Bypass -File tools\package.ps1
 #
@@ -29,6 +31,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $stage "gct\scripts") | Out
 Copy-Item (Join-Path $build "dsound.dll") $stage
 Copy-Item (Join-Path $build "gct.dll") (Join-Path $stage "gct")
 Copy-Item (Join-Path $root "scripts\*.lua") (Join-Path $stage "gct\scripts")
+$licenses = Join-Path $stage "gct\licenses"
+New-Item -ItemType Directory -Force -Path $licenses | Out-Null
+Copy-Item (Join-Path $root "CREDITS.md") $licenses
+$built = Join-Path $root "build\licenses"
+if (Test-Path $built) { Copy-Item (Join-Path $built "*") $licenses }
 
 $zip = Join-Path $root "dist\swbf2-online-gc-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }

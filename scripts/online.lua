@@ -129,16 +129,21 @@ local function relayout(screen, layout, fresh)
    local keep = screen.CurButton
    local first = ShowHideVerticalButtons(screen.buttons, layout)
    local b = not fresh and keep and type(screen.buttons) == "table" and screen.buttons[keep]
-   if not fresh and keep == nil then
+   if fresh then
+      screen.CurButton = first or keep
+   elseif keep == nil then
       -- The mouse is on no button (the game clears the selection as the
       -- mouse moves off one). A refresh keeps it that way: picking the first
       -- button again made a click anywhere on the screen press that button
       -- (the voice screen's on/off button flipped on every click).
       screen.CurButton = nil
-   elseif type(b) == "table" and not b.hidden then
-      screen.CurButton = keep
+   elseif type(b) == "table" and b.hidden then
+      screen.CurButton = first or keep -- that button went away
    else
-      screen.CurButton = first or keep
+      -- Kept, also when it is not one of these buttons: the Back button at
+      -- the bottom is "_back". A refresh moved that onto the first button,
+      -- so clicking Back on the voice screen turned voice chat on or off.
+      screen.CurButton = keep
    end
    SetCurButton(screen.CurButton)
 end
@@ -277,7 +282,8 @@ end
 -- ---- Screens ----------------------------------------------------------------------
 
 local hub_layout = new_layout("ifs.meta.title", { "rejoin", "find", "browse", "code", "friend", "host", "voice" })
-local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "players", "afk", "timer", "open" })
+local opts_layout = new_layout("ifs.meta.title", { "mode", "privacy", "afk", "timer", "open" })
+K.kMaxPlayers = 64
 local room_layout = new_layout("ifs.meta.title", { "start", "side", "voice", "leave" })
 K.kFriendButtons = 8
 local friend_tags = {}
@@ -308,14 +314,6 @@ local function ping_color(ms)
       return { 240, 220, 100 }
    end
    return { 255, 110, 100 }
-end
-
--- Host, versus: its side when it starts one of the game's even splits.
-K.kEvenSideOrder = { "first", "second", "random" }
-K.kEvenSideLabel = { first = "Rebels/Republic", second = "Empire/CIS", random = "Random" }
-function gct_room_even_label()
-   local v = GCT_KeepGet("even_side")
-   return "Your side in even splits: " .. (K.kEvenSideLabel[v] or K.kEvenSideLabel.first)
 end
 
 local function room_refresh(this)
@@ -398,14 +396,11 @@ local function room_refresh(this)
       note = "The host is picking the galaxy..."
    end
    set_line(this, 11, note)
-   -- Buttons: Start for the host; a side switch for versus players. The
-   -- versus host picks its side for the game's even splits here (it was a
-   -- row on Remaster's Galactic Conquest page, where a row added below the
-   -- page's own took no clicks).
+   -- Buttons: Start for the host; a side switch for versus players.
    this.buttons.start.hidden = not host
-   this.buttons.side.hidden = mode ~= "versus"
+   this.buttons.side.hidden = host or mode ~= "versus"
    set_label(this, "start", "Start")
-   set_label(this, "side", host and gct_room_even_label() or "Switch side")
+   set_label(this, "side", "Switch side")
    set_label(this, "voice", "Voice chat")
    set_label(this, "leave", "Leave")
    set_title(this, host and "Waiting room (you are hosting)" or "Waiting room")
@@ -494,14 +489,6 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
          else
             room_note = "Open Galactic Conquest from the single player menu to start."
          end
-      elseif this.CurButton == "side" and hosting() then
-         local v = GCT_KeepGet("even_side")
-         if not K.kEvenSideLabel[v] then
-            v = "first"
-         end
-         GCT_KeepSet("even_side", next_in(K.kEvenSideOrder, v))
-         log("the host's side in even splits: " .. tostring(GCT_KeepGet("even_side")))
-         room_refresh(this)
       elseif this.CurButton == "side" and room_host then
          local mine = "other"
          if type(gct_room) == "table" then
@@ -533,7 +520,13 @@ local function opts_refresh(this)
    local s = settings()
    set_label(this, "mode", "Mode: " .. (K.kModeNames[s.mode] or s.mode))
    set_label(this, "privacy", "Who can join: " .. (K.kPrivacyNames[s.privacy] or s.privacy))
-   set_label(this, "players", "Players: <  " .. s.players .. "  >   (up to 16)")
+   if this.prow then
+      -- The player count is a slider (2 to 64) below the buttons.
+      local slider = this.prow.slider
+      slider.thumbposn = (s.players - 2) / (K.kMaxPlayers - 2)
+      HSlider_MoveThumb(slider)
+      IFText_fnSetUString(this.prow.name, U("Players: " .. s.players))
+   end
    set_label(this, "afk", "Idle time before passing the turn: " .. math.floor(s.afk / 60) .. " min")
    set_label(this, "timer", "Turn time limit: " .. (((s.timer or 0) > 0) and (s.timer .. " min") or "Off"))
    set_label(this, "open", "Open the game")
@@ -541,12 +534,12 @@ local function opts_refresh(this)
    relayout(this, opts_layout)
 end
 
--- Host settings: one setting a step back (-1) or on (1). Players stops at 2
--- and 16; the others go round.
+-- Host settings: one setting a step back (-1) or on (1); with no setting
+-- picked, the player count (2 to 64). The others go round.
 function gct_opts_step(this, dir)
    local s = settings()
-   if this.CurButton == "players" then
-      s.players = math.max(2, math.min(16, (s.players or 4) + dir))
+   if this.CurButton == nil and this.prow then
+      s.players = math.max(2, math.min(K.kMaxPlayers, (s.players or 4) + dir))
    elseif this.CurButton == "mode" then
       s.mode = next_in(K.kModes, s.mode, dir < 0)
    elseif this.CurButton == "privacy" then
@@ -566,6 +559,19 @@ function gct_opts_step(this, dir)
 end
 
 gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
+   -- The player count: a slider below the buttons (when this game's
+   -- scripts have sliders; a button otherwise would need the old layout).
+   fnBuild = function(t)
+      if not (NewHSlider and HSlider_MoveThumb) then
+         return
+      end
+      t.prow = NewIFContainer({ ScreenRelativeX = 0.5, ScreenRelativeY = 0.84 })
+      t.prow.name = NewIFText({ font = "gamefont_small", textw = 200, texth = 22, x = -270, y = -11,
+                                halign = "left", valign = "vcenter", nocreatebackground = 1, string = "" })
+      t.prow.slider = NewHSlider({ x = 50, y = 0, width = 300, height = 20,
+                                   texturebg = "slider_sound", texturefg = "slider_fg" })
+      t.prow.slider.tag = "players"
+   end,
    -- Left and right change the highlighted setting, like the game's own
    -- option sliders (Accept still steps it forward).
    Input_GeneralLeft = function(this)
@@ -579,16 +585,23 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 0, {
       opts_refresh(this)
    end,
    Input_Accept = function(this)
+      local s = settings()
+      -- The player slider: a click or drag on it (this comes every frame
+      -- while held, so dragging follows the mouse).
+      if this.prow and gMouseOverHorz == this.prow.slider and this.prow.slider.fHitX then
+         local v = 2 + math.floor(this.prow.slider.fHitX * (K.kMaxPlayers - 2) + 0.5)
+         s.players = math.max(2, math.min(K.kMaxPlayers, v))
+         GCT_KeepSet("host_settings", s)
+         opts_refresh(this)
+         return
+      end
       if not accept_ok(this) then
          return
       end
-      local s = settings()
       if this.CurButton == "mode" then
          s.mode = next_in(K.kModes, s.mode)
       elseif this.CurButton == "privacy" then
          s.privacy = next_in(K.kPrivacy, s.privacy)
-      elseif this.CurButton == "players" then
-         s.players = (s.players >= 16) and 2 or (s.players + 1)
       elseif this.CurButton == "afk" then
          s.afk = next_in(K.kAfk, s.afk)
       elseif this.CurButton == "timer" then
@@ -1122,14 +1135,25 @@ gct_mp_code = make_screen("gct_mp_code", code_layout, 0, {
 -- with chat commands on the galaxy (chat.lua): /voice off, /mute name,
 -- /volume name 50.
 
-K.kVoiceRows = 8
-K.voice_layout = new_layout("ifs.meta.title", { "toggle", "everyone", "mic", "key", "fade" })
+K.kVoiceRows = 10
+K.voice_layout = new_layout("ifs.meta.title", { "toggle", "everyone", "mic", "key", "test", "soft", "fade" })
+-- Up to seven buttons above the sliders: a little closer together than on
+-- the other screens (0.9.81).
+K.voice_layout.yHeight = 32
+K.voice_layout.ySpacing = 0
 -- The first rows are this machine's own sliders; the players come after.
 -- Every slider has 100% (the normal level) in the middle: below it the
 -- slider runs from lo to 100, above it from 100 to hi.
 K.voice_own = {
    { id = "*all", name = "All voices", lo = 0, mid = 100, hi = 200 },
    { id = "*boost", name = "My mic boost", lo = 50, mid = 100, hi = 400 },
+   -- 0.9.70, the mod's own microphone: how much background noise is
+   -- removed, and (open mic) how loud you must be before it sends: all the
+   -- way left is automatic (the speech detector decides).
+   { id = "*noise", name = "Noise suppression", lo = 0, mid = 50, hi = 100, own_mic = true,
+     fmt = function(v) return (v <= 0) and "off" or (v .. "%") end },
+   { id = "*sense", name = "Mic sensitivity", lo = -85, mid = -50, hi = -20, own_mic = true, open_mic = true,
+     fmt = function(v) return (v <= -85) and "auto" or (v .. " dB") end },
 }
 
 -- Where on a slider (0 to 1) a value goes, and the value at a place on it.
@@ -1151,7 +1175,7 @@ function K.voice_value(row, pos)
    end
    return math.floor(v / 5 + 0.5) * 5 -- in steps of 5%
 end
-K.kVoiceRowY = 30 -- pixels between player rows
+K.kVoiceRowY = 26 -- pixels between player rows
 
 -- The other players in this game (host: its seats; player: the host's
 -- waiting room list, or the galaxy's seats), as { id, name }.
@@ -1229,6 +1253,19 @@ local function voice_refresh(this)
    set_label(this, "mic", "Microphone: " .. (open_mic and "Always on" or "Push to talk"))
    set_label(this, "key", listening and "Talk key: press a key...  (click or Esc cancels)" or ("Talk key: " .. GCT_VoiceKey()))
    this.buttons.fade.hidden = not (on and GCT_VoiceFade)
+   -- Test my mic: your own voice played back to you, exactly as the others
+   -- would hear it (nothing is sent meanwhile). Off each time the screen opens.
+   local own_test = false -- Lua 5.0: no select()
+   if GCT_VoiceMicTest and GCT_VoiceMicLevel then
+      local _, _, _, own = GCT_VoiceMicLevel()
+      own_test = own
+   end
+   this.buttons.test.hidden = not (on and own_test)
+   this.buttons.soft.hidden = not (on and GCT_VoiceSoftHighs)
+   if GCT_VoiceSoftHighs then
+      set_label(this, "soft", "Softer highs (for earbuds): " .. (GCT_VoiceSoftHighs() and "On" or "Off"))
+   end
+   set_label(this, "test", "Test my mic: " .. ((GCT_VoiceMicTest and GCT_VoiceMicTest() > 0) and "On (you hear yourself)" or "Off"))
    if GCT_VoiceFade then
       set_label(this, "fade", "Fade with distance: " .. (GCT_VoiceFade() == "clear" and "Clear" or "Realistic"))
    end
@@ -1236,9 +1273,15 @@ local function voice_refresh(this)
    -- This machine's own sliders first (when this version has them), then
    -- one per player.
    local list = {}
+   local level, sending, speech, own_mic
+   if GCT_VoiceMicLevel then
+      level, sending, speech, own_mic = GCT_VoiceMicLevel()
+   end
    if GCT_VoiceMaster and GCT_VoiceMicBoost then
       for _, own in ipairs(K.voice_own) do
-         table.insert(list, own)
+         if (not own.own_mic or (own_mic and GCT_VoiceNoise)) and (not own.open_mic or open_mic) then
+            table.insert(list, own)
+         end
       end
    end
    for _, p in ipairs(players) do
@@ -1260,6 +1303,10 @@ local function voice_refresh(this)
             v = GCT_VoiceMaster()
          elseif p.id == "*boost" then
             v = GCT_VoiceMicBoost()
+         elseif p.id == "*noise" then
+            v = GCT_VoiceNoise()
+         elseif p.id == "*sense" then
+            v = GCT_VoiceSense()
          else
             v = GCT_VoiceVolume(p.id)
          end
@@ -1274,7 +1321,7 @@ local function voice_refresh(this)
          else
             IFObj_fnSetColor(rows["name" .. i], 255, 255, 255)
          end
-         IFText_fnSetUString(rows["pct" .. i], U((v <= 0) and "muted" or (v .. "%")))
+         IFText_fnSetUString(rows["pct" .. i], U(p.fmt and p.fmt(v) or ((v <= 0) and "muted" or (v .. "%"))))
          local slider = rows["slider" .. i]
          slider.thumbposn = K.voice_pos(p, v)
          HSlider_MoveThumb(slider)
@@ -1291,13 +1338,24 @@ local function voice_refresh(this)
       first = "Press the key (or mouse button 3, 4 or 5) to talk with."
    elseif GCT_VoiceKeyClash and GCT_VoiceKeyClash() then
       first = "The game uses " .. GCT_VoiceKey() .. " too: pick another talk key."
+   elseif open_mic and own_mic then
+      first = "Your microphone is always on: it sends only while it hears you talk."
    elseif open_mic then
       first = "Your microphone is always on (Steam sends only when you speak)."
    else
       first = "Hold " .. GCT_VoiceKey() .. " to talk. In battles, players near you hear you."
    end
    set_line(this, 1, first)
-   set_line(this, 2, (on and table.getn(players) == 0) and "Other players show here once you are in a game." or "")
+   -- The microphone's level (the mod's own microphone), to set the
+   -- sensitivity by: what it hears now, and whether that is going out.
+   local second = (on and table.getn(players) == 0) and "Other players show here once you are in a game." or ""
+   if on and own_mic and level then
+      local db = math.floor(level + 0.5)
+      second = "Your mic: " .. ((db <= -100) and "silent" or (db .. " dB")) ..
+               (sending and ((GCT_VoiceMicTest and GCT_VoiceMicTest() > 0) and ", playing back to you" or ", sending")
+                        or (speech and ", hears speech" or ""))
+   end
+   set_line(this, 2, second)
    set_title(this, "Voice chat")
    relayout(this, K.voice_layout)
 end
@@ -1316,6 +1374,10 @@ local function voice_slide(this, step)
       get, set = function() return GCT_VoiceMaster() end, function(_, v) GCT_VoiceSetMaster(v) end
    elseif id == "*boost" then
       get, set = function() return GCT_VoiceMicBoost() end, function(_, v) GCT_VoiceSetMicBoost(v) end
+   elseif id == "*noise" then
+      get, set = function() return GCT_VoiceNoise() end, function(_, v) GCT_VoiceSetNoise(v) end
+   elseif id == "*sense" then
+      get, set = function() return GCT_VoiceSense() end, function(_, v) GCT_VoiceSetSense(v) end
    end
    local v
    if step then
@@ -1336,6 +1398,9 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
       enter_screen(this, bFwd, K.voice_layout)
       if GCT_VoiceListenKey then
          GCT_VoiceListenKey(false)
+      end
+      if GCT_VoiceSetMicTest then
+         GCT_VoiceSetMicTest(0) -- the mic test starts off
       end
       this.next_refresh = 0
       voice_refresh(this)
@@ -1372,6 +1437,15 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
       if voice_slide(this) then
          return
       end
+      -- A held mouse button repeats this every frame, which flipped the
+      -- on/off buttons back and forth while held (0.9.62). A button acts on
+      -- the press only: a repeat within 0.2 s of the last one is ignored.
+      local t = GCT_Clock and GCT_Clock() or 0
+      local held = this.accept_t and t - this.accept_t < 0.2
+      this.accept_t = t
+      if held then
+         return
+      end
       if not accept_ok(this) then
          return
       end
@@ -1384,6 +1458,11 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
          GCT_VoiceSetOpenMic(not GCT_VoiceOpenMic())
       elseif this.CurButton == "key" then
          GCT_VoiceListenKey(true)
+         log("voice screen: waiting for a talk key")
+      elseif this.CurButton == "soft" and GCT_VoiceSetSoftHighs then
+         GCT_VoiceSetSoftHighs(not GCT_VoiceSoftHighs())
+      elseif this.CurButton == "test" and GCT_VoiceSetMicTest then
+         GCT_VoiceSetMicTest((GCT_VoiceMicTest() > 0) and 0 or 100)
       elseif this.CurButton == "fade" and GCT_VoiceSetFade then
          GCT_VoiceSetFade(GCT_VoiceFade() == "clear" and "realistic" or "clear")
       end
@@ -1392,12 +1471,17 @@ gct_mp_voice = make_screen("gct_mp_voice", K.voice_layout, 2, {
    Input_Back = function(this)
       if GCT_VoiceListening and GCT_VoiceListening() then
          GCT_VoiceListenKey(false) -- Esc only cancels the key
+         log("voice screen: Esc cancelled the talk key")
          voice_refresh(this)
          return
       end
+      log("voice screen: closed")
+      if GCT_VoiceSetMicTest then
+         GCT_VoiceSetMicTest(0)
+      end
       ScriptCB_PopScreen()
    end,
-}, 0.26) -- higher than the other screens: five buttons above the sliders
+}, 0.27) -- higher than the other screens: up to six buttons above the sliders
 
 gct_mp_online = make_screen("gct_mp_online", hub_layout, 0, {
    Enter = function(this, bFwd)
@@ -1598,7 +1682,7 @@ function gct_on_gc_message(from, m)
       if not GCT_NetIsHost() and (room_host == nil or room_host == from) and type(m.players) == "table" then
          room_host = from
          local players = {}
-         for i = 1, math.min(table.getn(m.players), 16) do
+         for i = 1, math.min(table.getn(m.players), 64) do
             local p = m.players[i]
             if type(p) == "table" and type(p.id) == "string" then
                local ping = (type(p.ping) == "number" and p.ping >= 0 and p.ping < 10000) and math.floor(p.ping) or nil
@@ -1613,7 +1697,7 @@ function gct_on_gc_message(from, m)
             return (type(v) == "number" and v >= lo and v <= hi) and math.floor(v) or nil
          end
          gct_room = { mode = (m.mode == "versus") and "versus" or "coop", started = m.started and true or nil,
-                      players = players, max = small(m.max, 2, 16), timer = small(m.timer, 0, 10),
+                      players = players, max = small(m.max, 2, 64), timer = small(m.timer, 0, 10),
                       afk = small(m.afk, 10, 3600) }
          room_note = ""
       end
@@ -1733,8 +1817,7 @@ K.kEven = {
 }
 K.kSides = { "first", "second", "random" }
 K.kSideNames = { first = "Rebels/Republic", second = "Empire/CIS", random = "random" }
--- (The host's side in them is picked in the waiting room.)
-K.kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_online" }
+K.kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_even_side", "gct_online" }
 
 local function even_side()
    local s = GCT_KeepGet("even_side")
@@ -1801,6 +1884,8 @@ local function grow_list(this, want)
    end
    local step = b.y - a.y
    local added = want - lay.showcount
+   bl.gct_stock_last = bl.gct_stock_last or last -- the list's own last row
+   bl.gct_step = step
    for i = 1, added do
       local row = lay.CreateFn({ x = 0, y = 0, width = lay.width, height = lay.yHeight, iIdx = last + i,
                                  listboxlayout = lay })
@@ -1823,9 +1908,105 @@ local function grow_list(this, want)
    log("the Galactic Conquest list has " .. want .. " rows (was " .. (want - added) .. ")")
 end
 
+-- Rows added to the list are drawn but the game's mouse test never finds
+-- them (only rows made with the page take the mouse), so a click on one
+-- pressed nothing (0.9.61: the Side row). After the game's own mouse
+-- handling, when the mouse is on no row, the mod asks whether the mouse
+-- would be on the list's own last row if it were that many rows higher;
+-- if so, it is on that added row. The mouse is in screen pixels and the
+-- rows in the page's own units, so the scale between them is learned from
+-- the list's own rows the first time the mouse is on one.
+K.kScales = { 1 } -- until learned, every likely scale is tried
+function gct_added_row_mouse(screen, x, y)
+   local bl = type(screen) == "table" and screen.buttonlist
+   if type(bl) ~= "table" or not bl.gct_stock_last or not page_is_list(screen) or screen.CurButton or
+      gMouseListBox or type(x) ~= "number" or type(y) ~= "number" or not IFObj_fnIsMouseOver then
+      return
+   end
+   local lay = bl.Layout
+   local last = bl.gct_stock_last
+   local base = bl[last]
+   if type(lay) ~= "table" or type(base) ~= "table" then
+      return
+   end
+   for k = last + 1, lay.showcount do
+      local row = bl[k]
+      if type(row) == "table" and IFObj_fnGetVis and IFObj_fnGetVis(row) then
+         local h = gScrnH or 600
+         local scales = K.kScaleLearned and K.kScales or { 1, h / 600, h / 480, 600 / h, 480 / h }
+         for _, scale in ipairs(scales) do
+            if IFObj_fnIsMouseOver(base, x, y - (k - last) * bl.gct_step * scale) then
+               local idx = (lay.FirstShownIdx or 1) + k - 1
+               local item = screen.datalist[idx]
+               if type(item) ~= "table" then
+                  return
+               end
+               if lay.CursorIdx ~= idx then
+                  lay.CursorIdx = idx
+                  if ListManager_fnFillContents then
+                     ListManager_fnFillContents(bl, screen.datalist, lay)
+                  end
+               end
+               gMouseListBox = bl
+               if row.button and SetCurButtonTable then
+                  SetCurButtonTable(row.button)
+               end
+               screen.CurButton = item.tag
+               return
+            end
+         end
+      end
+   end
+end
+
+-- Learns the scale (see above) while the mouse is on one of the list's own
+-- rows: the row's height in pixels (found by moving the test up and down a
+-- pixel at a time to its edges) over its height in the page's units.
+function gct_learn_row_scale(screen, x, y)
+   local bl = type(screen) == "table" and screen.buttonlist
+   if K.kScaleLearned or type(bl) ~= "table" or not bl.gct_stock_last or not IFObj_fnIsMouseOver or
+      type(x) ~= "number" or type(y) ~= "number" then
+      return
+   end
+   for i = 1, bl.gct_stock_last do
+      local row = bl[i]
+      local units = type(row) == "table" and (row.fHotspotH or (bl.Layout and bl.Layout.yHeight))
+      if type(units) == "number" and units > 0 and IFObj_fnIsMouseOver(row, x, y) then
+         local up, down = 0, 0
+         while up < 600 and IFObj_fnIsMouseOver(row, x, y - up - 1) do
+            up = up + 1
+         end
+         while down < 600 and IFObj_fnIsMouseOver(row, x, y + down + 1) do
+            down = down + 1
+         end
+         if up < 600 and down < 600 then
+            K.kScales = { (up + down + 1) / units }
+            K.kScaleLearned = true
+            log("Galactic Conquest list: mouse scale " .. string.format("%.3f", K.kScales[1]))
+         end
+         return
+      end
+   end
+end
+
+if type(gHandleMouse) == "function" and not gct_stock_handle_mouse then
+   gct_stock_handle_mouse = gHandleMouse
+   gHandleMouse = function(screen, x, y)
+      local r = gct_stock_handle_mouse(screen, x, y)
+      if screen == ifs_sp_gc_main then
+         gct_learn_row_scale(screen, x, y)
+         gct_added_row_mouse(screen, x, y)
+      end
+      return r
+   end
+end
+
 -- Puts the mod's entries in the list (the ones this moment shows), after the
 -- game's own, and redraws the list if it has been drawn.
 local function fill_list(this)
+   if gct_page_tabs then
+      gct_page_tabs(this)
+   end
    local keep = {}
    for i = 1, table.getn(this.datalist) do
       local item = this.datalist[i]
@@ -1892,7 +2073,44 @@ end
 
 
 -- Sets which of the page's buttons show; the page's own refresh does the rest.
+-- While the host picks the galaxy for an online game, the menu's top tabs
+-- (Singleplayer, Multiplayer, Options, Profile) are hidden and take no
+-- clicks: going to another menu from here left the online game half set up.
+K.kHiddenTabs = { "_tab_single", "_tab_multi", "_tab_options", "_tab_profile" }
+-- The page's tab rows: this._Tabs is the main row (Singleplayer, Multiplayer,
+-- Options, Profile, and the window's - and X, which stay), this._Tabs1 the
+-- Singleplayer row (Campaign, Galactic Conquest, Instant Action, Career),
+-- hidden whole.
+function gct_page_tabs(this)
+   local hide = choosing_galaxy()
+   if not IFObj_fnSetVis or (not hide and not this.gct_tabs_hidden) then
+      return
+   end
+   this.gct_tabs_hidden = hide or nil
+   local main = this._Tabs
+   if type(main) == "table" then
+      for _, tag in ipairs(K.kHiddenTabs) do
+         if type(main[tag]) == "table" then
+            IFObj_fnSetVis(main[tag], not hide)
+         end
+      end
+   end
+   for g = 1, 3 do
+      local group = this["_Tabs" .. g]
+      if type(group) == "table" then
+         IFObj_fnSetVis(group, not hide)
+      end
+   end
+end
+
+-- A tab the host cannot use while picking the galaxy (all but - and X).
+function gct_tab_blocked(tag)
+   return choosing_galaxy() and type(tag) == "string" and string.sub(tag, 1, 5) == "_tab_" and tag ~= "_tab_mini" and
+          tag ~= "_tab_quit"
+end
+
 local function gc_page_flags(this)
+   gct_page_tabs(this)
    if page_is_list(this) then
       return fill_list(this)
    end
@@ -1987,6 +2205,9 @@ local function add_gc_button()
    screen.Input_Accept = function(this, a, b)
       if page_is_list(this) then
          log("Galactic Conquest page (list) pressed: " .. tostring(this.CurButton))
+      end
+      if gct_tab_blocked(this.CurButton) then
+         return -- hidden while the host picks the galaxy
       end
       if this.CurButton == "gct_online" then
          if accept_ok(this) then
@@ -2363,7 +2584,7 @@ local function take_over(t, from, code)
    local seats = (t and type(t.seats) == "table") and t.seats or {}
    local s = { mode = (t and t.mode == "versus") and "versus" or "coop",
                privacy = code and "code" or "public", unlisted = true,
-               players = math.min(16, math.max(4, table.getn(seats))), afk = 180 }
+               players = math.min(64, math.max(4, table.getn(seats))), afk = 180 }
    GCT_KeepSet("host_settings", s)
    GCT_KeepSet("join_code", code)
    GCT_KeepSet("takeover_from", from)

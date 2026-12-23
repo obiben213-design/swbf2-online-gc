@@ -1,5 +1,11 @@
 # Credits
 
+## Opus and RNNoise (Xiph.Org Foundation and contributors)
+
+https://opus-codec.org and https://gitlab.xiph.org/xiph/rnnoise
+
+The mod's own voice chat microphone (0.9.70) compresses voice with the Opus codec and removes background noise with RNNoise. Both are used under their BSD licenses. They are downloaded and built with the mod (`CMakeLists.txt`), and their license files come with every release in `gct\licenses` (`opus-COPYING.txt`, `rnnoise-COPYING.txt`).
+
 ## Alpha5k, FC-Plugins (Multiplayer GC)
 
 https://github.com/Alpha5k/FC-Plugins
