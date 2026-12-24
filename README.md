@@ -9,7 +9,7 @@ Play Galactic Conquest online with friends, in co-op or versus, on the Steam ver
 - **Real online battles:** every Galactic Conquest battle is played as a normal multiplayer match, with each player on their own side.
 - **Ways to join:** a waiting room, Find Match, a game browser, join codes, and Join a friend through Steam.
 - **Joining during a game:** players can join a game already in progress, and use Rejoin to get back into their last game.
-- **Host leaves:** if the host leaves, another player can take over the game so everyone can carry on.
+- **Host leaves:** if the host leaves, the next player in line is asked to host so everyone can carry on. If they are gone or say no, the player after them is asked 25 seconds later. Rejoin finds the game however many times its host has changed.
 - **Even splits in versus:** both sides can start with half the galaxy.
 - **Chat:** on the galaxy screen and in the waiting room (press T).
 

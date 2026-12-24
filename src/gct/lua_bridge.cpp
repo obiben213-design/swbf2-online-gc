@@ -131,7 +131,8 @@ static int __cdecl GCT_NetLobbyResults(lua_State* L)
    static const std::vector<std::string> keys = {"gct_protocol", "gct_version", "gct_mode", "gct_era",
                                                  "gct_name",     "gct_state",   "gct_listed", "gct_fm",
                                                  "gct_code",     "gct_open",    "gct_from",
-                                                 "gct_turn",     "gct_sides",   "gct_win",    "gct_diff"};
+                                                 "gct_turn",     "gct_sides",   "gct_win",    "gct_diff",
+                                                 "gct_root"};
    std::vector<LobbyInfo> found;
    const int n = net_lobby_results(found, keys);
    if (n < 0) {
@@ -238,10 +239,11 @@ static int __cdecl GCT_NetSameCode(lua_State* L)
 }
 
 // The last game joined as a player, kept in gct\last_game.ini so it survives
-// a crash. GCT_NetRememberGame(lobby, name[, code]) saves it (each value is
-// checked: lobby digits, a printable name, a code of letters and digits);
-// GCT_NetRememberGame() clears it. GCT_NetLastGame() returns
-// {lobby = ..., name = ..., code = ...} or nil.
+// a crash. GCT_NetRememberGame(lobby, name[, code[, root]]) saves it (each
+// value is checked: lobby and root digits, a printable name, a code of letters
+// and digits; root is the game's first lobby, the same through every take
+// over); GCT_NetRememberGame() clears it. GCT_NetLastGame() returns
+// {lobby = ..., name = ..., code = ..., root = ...} or nil.
 static bool only(const char* s, size_t max, bool (*ok)(char))
 {
    if (!s || strlen(s) > max) return false;
@@ -263,22 +265,25 @@ static int __cdecl GCT_NetRememberGame(lua_State* L)
    }
    const char* name = lua::tostring(L, 2);
    const char* code = lua::tostring(L, 3);
+   const char* root = lua::tostring(L, 4);
    if (!lobby[0] || !only(lobby, 20, is_digit) || !only(name ? name : "", 24, is_name_char) ||
-       !only(code ? code : "", 16, is_code_char)) {
+       !only(code ? code : "", 16, is_code_char) || !only(root ? root : "", 20, is_digit)) {
       lua::pushboolean(L, 0);
       return 1;
    }
    WritePrivateProfileStringA("LastGame", "Lobby", lobby, g_last_game_path);
    WritePrivateProfileStringA("LastGame", "Name", name ? name : "", g_last_game_path);
    WritePrivateProfileStringA("LastGame", "Code", code ? code : "", g_last_game_path);
+   WritePrivateProfileStringA("LastGame", "Root", root ? root : "", g_last_game_path);
    lua::pushboolean(L, 1);
    return 1;
 }
 
 static int __cdecl GCT_NetLastGame(lua_State* L)
 {
-   char lobby[32] = {}, name[32] = {}, code[32] = {};
+   char lobby[32] = {}, name[32] = {}, code[32] = {}, root[32] = {};
    if (g_last_game_path[0]) {
+      GetPrivateProfileStringA("LastGame", "Root", "", root, sizeof(root), g_last_game_path);
       GetPrivateProfileStringA("LastGame", "Lobby", "", lobby, sizeof(lobby), g_last_game_path);
       GetPrivateProfileStringA("LastGame", "Name", "", name, sizeof(name), g_last_game_path);
       GetPrivateProfileStringA("LastGame", "Code", "", code, sizeof(code), g_last_game_path);
@@ -297,6 +302,9 @@ static int __cdecl GCT_NetLastGame(lua_State* L)
    lua::rawset(L, -3);
    lua::pushstring(L, "code");
    lua::pushstring(L, code);
+   lua::rawset(L, -3);
+   lua::pushstring(L, "root");
+   lua::pushstring(L, only(root, 20, is_digit) ? root : ""); // a bad root is dropped, not the game
    lua::rawset(L, -3);
    return 1;
 }

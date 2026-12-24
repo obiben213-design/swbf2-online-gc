@@ -117,7 +117,7 @@ end
 local kOnlineKeys = {
    "turn", "turn_start", "seats", "teams", "team_picks", "even_side", "battle_live",
    "battle_soon", "battle_left", "battle_side", "bscreen", "host_left_battle",
-   "need_ready", "net_changes", "delta_seq", "takeover_from", "host_cards", "cards_host", "gc_victory", "turn_clock", "mouse_prefs",
+   "need_ready", "net_changes", "delta_seq", "takeover_from", "takeover_root", "host_cards", "cards_host", "gc_victory", "turn_clock", "mouse_prefs",
    "last_stand_done",
 }
 function gct_clear_online_state(why)
@@ -426,6 +426,7 @@ local function make_turn(turn_no, team)
       names = names_for(seats),
       teams = teams,
       leaders = leaders,
+      root = gct_game_root and gct_game_root() or nil, -- the game's first lobby (for Rejoin)
    }
 end
 
@@ -1437,6 +1438,9 @@ local function valid_turn(m)
    end
    if m.teams ~= nil and type(m.teams) ~= "table" then
       return false
+   end
+   if m.root ~= nil and not (type(m.root) == "string" and string.len(m.root) <= 20 and string.find(m.root, "^%d+$")) then
+      m.root = nil
    end
    for id, name in pairs(m.names) do
       m.names[id] = clean_name(name)

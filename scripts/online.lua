@@ -656,6 +656,7 @@ gct_mp_opts = make_screen("gct_mp_opts", opts_layout, 1, {
          s.unlisted = nil
          opts_from_find = nil
          GCT_KeepSet("takeover_from", nil)
+         GCT_KeepSet("takeover_root", nil)
          GCT_KeepSet("host_settings", s)
          GCT_KeepSet("teams", nil)      -- a new game: no sides from an old one
          GCT_KeepSet("team_picks", nil)
@@ -2496,6 +2497,7 @@ local function host_publish()
       gct_name = safe_text(GCT_NetName(GCT_NetSelf()), 24),
       gct_listed = (s.privacy == "public" and not s.unlisted) and "1" or "0",
       gct_from = GCT_KeepGet("takeover_from") or "",
+      gct_root = gct_game_root and gct_game_root() or "",
       gct_code = code and GCT_NetCodeHash(code) or "",
       gct_state = playing and "playing" or "room",
       gct_era = current_era(),
@@ -2718,10 +2720,22 @@ gct_online_notice = notice
 -- (In a function of its own: the file has used up the main chunk's locals.)
 local handoff = (function()
 local H = {}
--- Looking for the game that took over from `from` (a lobby ID), every 3 s.
+-- Looking for the game that took over from `from` (a lobby ID): a search
+-- every 3 s for lobbies whose `key` (gct_from, or gct_root for Rejoin) is
+-- `from`; pick(list) chooses one (default: one that is not `from` itself).
+-- tick(ticks), if given, runs every frame while looking.
 local follow
-local function follow_start(from, limit, found, none)
-   follow = { from = from, ticks = 0, limit = limit, found = found, none = none }
+local function follow_start(from, limit, found, none, key, pick, tick)
+   follow = { from = from, ticks = 0, limit = limit, found = found, none = none,
+              key = key or "gct_from", pick = pick, tick = tick }
+end
+
+local function pick_from(f, list)
+   for _, g in ipairs(list) do
+      if type(g) == "table" and g.from == f.from and type(g.lobby) == "string" and g.lobby ~= f.from then
+         return g
+      end
+   end
 end
 
 local function follow_frame()
@@ -2734,16 +2748,21 @@ local function follow_frame()
       local list = GCT_NetLobbyResults()
       if list then
          f.searching = nil
-         for _, g in ipairs(list) do
-            if type(g) == "table" and g.from == f.from and type(g.lobby) == "string" and g.lobby ~= f.from then
-               follow = nil
-               f.found(g)
-               return
-            end
+         local g = (f.pick or pick_from)(f, list)
+         if g then
+            follow = nil
+            f.found(g)
+            return
          end
       end
    elseif math.mod(f.ticks, 30) == 1 then
-      f.searching = GCT_NetFindLobbies and GCT_NetFindLobbies("gct_from", f.from) and true or nil
+      f.searching = GCT_NetFindLobbies and GCT_NetFindLobbies(f.key, f.from) and true or nil
+   end
+   if f.tick then
+      f.tick(f.ticks)
+      if follow ~= f then
+         return -- the tick ended the search (this player took over)
+      end
    end
    if f.ticks >= f.limit then
       follow = nil
@@ -2764,16 +2783,54 @@ local function join_quiet(lobby, label, code)
    return gct_join_lobby(lobby)
 end
 
+local function is_lobby_id(v)
+   return type(v) == "string" and string.len(v) <= 20 and string.find(v, "^%d+$") ~= nil
+end
+
+-- Rejoin by the game's first lobby (gct_root, the same through every take
+-- over): the last game itself if it is still open, else the newest game
+-- that took over (one no other result took over from).
+local function pick_root(f, list)
+   local live = {}
+   for _, g in ipairs(list) do
+      if type(g) == "table" and is_lobby_id(g.lobby) and (g.members or 0) >= 1 then
+         if g.lobby == f.last then
+            f.limit = f.ticks -- the last game is still going: join it now
+            return nil
+         end
+         table.insert(live, g)
+      end
+   end
+   for _, g in ipairs(live) do
+      local newest = true
+      for _, o in ipairs(live) do
+         if o.from == g.lobby then
+            newest = false
+         end
+      end
+      if newest then
+         return g
+      end
+   end
+end
+
 -- The hub's Rejoin: the game that took over from the last one if there is
 -- one, else the last game itself.
 function gct_online_rejoin(last)
    local code = (last.code ~= "") and last.code or nil
-   follow_start(last.lobby, 40, function(g)
+   local function found(g)
       log("rejoin: " .. safe_text(g.name, 24) .. " took over that game")
       join_found(g.lobby, g.name or "the host", code)
-   end, function()
+   end
+   local function none()
       join_found(last.lobby, last.name ~= "" and last.name or "the host", code)
-   end)
+   end
+   if is_lobby_id(last.root) then
+      follow_start(last.root, 70, found, none, "gct_root", pick_root)
+      follow.last = last.lobby
+   else
+      follow_start(last.lobby, 70, found, none)
+   end
 end
 
 local function last_lobby()
@@ -2781,8 +2838,55 @@ local function last_lobby()
    return last and last.lobby, last and (last.code ~= "") and last.code or nil
 end
 
+-- The game's first lobby: kept through every take over, so Rejoin can find
+-- the game however many hosts it has had.
+function gct_game_root()
+   local root = GCT_KeepGet("takeover_root")
+   if is_lobby_id(root) then
+      return root
+   end
+   local id = GCT_NetLobbyId and GCT_NetLobbyId() or ""
+   return id ~= "" and id or nil
+end
+
+-- Remembers the game for Rejoin once its lobby is known. (Hosting opens the
+-- lobby a moment after GCT_NetHost, so the host's own game is remembered
+-- here; a player's again once the host's turn says the game's first lobby.)
+local remembered
+local function remember_frame()
+   if not GCT_NetRememberGame or not GCT_NetActive or not GCT_NetActive() then
+      return
+   end
+   local id = GCT_NetLobbyId()
+   if id == "" then
+      return
+   end
+   local name, code, root
+   if GCT_NetIsHost() then
+      name = GCT_NetName(GCT_NetSelf())
+      code = GCT_KeepGet("join_code")
+      root = gct_game_root()
+   else
+      local t = GCT_KeepGet("turn")
+      root = type(t) == "table" and is_lobby_id(t.root) and t.root or nil
+      local last = GCT_NetLastGame and GCT_NetLastGame()
+      if not room_host or not root or not last or last.lobby ~= id then
+         return -- remembered when it connected; this only adds the first lobby
+      end
+      name = GCT_NetName(room_host)
+      code = (last.code ~= "") and last.code or nil
+   end
+   local key = id .. ":" .. (root or "")
+   if remembered ~= key then
+      remembered = key
+      GCT_NetRememberGame(id, safe_text(name, 24), code, root)
+   end
+end
+
 -- This player hosts the galaxy as it is now.
 local function take_over(t, from, code)
+   follow = nil
+   H.wait = nil
    GCT_NetLeave()
    local seats = (t and type(t.seats) == "table") and t.seats or {}
    local s = { mode = (t and t.mode == "versus") and "versus" or "coop",
@@ -2791,58 +2895,109 @@ local function take_over(t, from, code)
    GCT_KeepSet("host_settings", s)
    GCT_KeepSet("join_code", code)
    GCT_KeepSet("takeover_from", from)
+   GCT_KeepSet("takeover_root", (t and is_lobby_id(t.root)) and t.root or from)
    GCT_KeepSet("seats", nil)
    GCT_KeepSet("teams", (t and type(t.teams) == "table") and t.teams or nil) -- everyone keeps their side
    GCT_KeepSet("team_picks", nil)
    GCT_KeepSet("turn", nil)
    GCT_KeepSet("battle_live", nil)
    GCT_KeepSet("battle_soon", nil)
+   gct_published = {} -- a new lobby: every value goes to it
+   remembered = nil
    if not GCT_NetHost(s.privacy, s.players) then
       log("take over: could not host (see the Net: lines)")
       notice("Could not open the game (see gct.log). Back to the menu.", back_to_menu)
       return
    end
    log("took over as host (" .. s.mode .. ") from lobby " .. from)
-   if GCT_NetRememberGame and GCT_NetLobbyId() ~= "" then
-      GCT_NetRememberGame(GCT_NetLobbyId(), safe_text(GCT_NetName(GCT_NetSelf()), 24), code)
-   end
    -- Reopen the galaxy as its host (it goes to the others when they join).
    ifs_freeform_main:SaveState()
    SetState("shell")
 end
 
+-- Each player who could host, in seat order, gets this long (25 s) to open
+-- the game before the next one is asked (one who already left, or said No,
+-- never opens it).
+local kAskEvery = 250
+
 local function host_left_galaxy(peer, t)
    local from, code = last_lobby()
-   local next_id
+   local order = {}
    if t and type(t.seats) == "table" then
-      for i = 1, table.getn(t.seats) do
-         if not next_id and t.seats[i] ~= peer then
-            next_id = t.seats[i]
+      for i = 1, math.min(16, table.getn(t.seats)) do
+         if type(t.seats[i]) == "string" and t.seats[i] ~= peer then
+            table.insert(order, t.seats[i])
          end
       end
    end
-   if not from or not next_id then
+   local mine
+   for i = 1, table.getn(order) do
+      if order[i] == GCT_NetSelf() then
+         mine = i
+      end
+   end
+   if not from or not mine then
       notice("The host left the game. Back to the menu.", back_to_menu)
-   elseif next_id == GCT_NetSelf() then
+      return
+   end
+   local function name_of(id)
+      return safe_text((t.names and t.names[id]) or GCT_NetName(id), 20)
+   end
+   local h = { asked = false, done = false }
+   local function ask()
+      h.asked = true
+      H.wait = nil
       table.insert(notices, { yesno = true,
          text = "The host left. Host the game so everyone can carry on?",
-         after = function() take_over(t, from, code) end,
+         after = function()
+            if not h.done then
+               h.done = true
+               take_over(t, from, code)
+            end
+         end,
          no = function()
-            log("did not take over")
-            back_to_menu()
+            if not h.done then
+               h.done = true
+               follow = nil
+               log("did not take over")
+               back_to_menu()
+            end
          end })
-      log("notice: asked to take over")
-   else
-      local name = safe_text((t.names and t.names[next_id]) or GCT_NetName(next_id), 20)
-      H.wait = "The host left. Waiting for " .. name .. " to host..."
-      follow_start(from, 600, function(g)
-         H.wait = nil
-         join_quiet(g.lobby, g.name or name, code)
-      end, function()
-         H.wait = nil
-         notice("No one took over the game. Back to the menu.", back_to_menu)
-      end)
+      log("notice: asked to take over (" .. mine .. " in line)")
    end
+   local function waiting_for(k)
+      if not h.asked then
+         H.wait = "The host left. Waiting for " .. name_of(order[k]) .. " to host..."
+      end
+   end
+   if mine == 1 then
+      ask()
+   else
+      waiting_for(1)
+   end
+   follow_start(from, kAskEvery * table.getn(order) + 350, function(g)
+      H.wait = nil
+      if h.done then
+         return
+      end
+      h.done = true -- someone earlier in line took over (a question still open does nothing)
+      join_quiet(g.lobby, g.name or "the host", code)
+   end, function()
+      H.wait = nil
+      if not h.done then
+         h.done = true
+         notice("No one took over the game. Back to the menu.", back_to_menu)
+      end
+   end, nil, nil, function(ticks)
+      if math.mod(ticks, kAskEvery) == 0 then
+         local k = ticks / kAskEvery + 1 -- whose turn to be asked now
+         if k == mine and not h.asked then
+            ask()
+         elseif k < mine then
+            waiting_for(k)
+         end
+      end
+   end)
 end
 
 -- Players who left during a battle (recorded by mission.lua), and a host who
@@ -2886,6 +3041,7 @@ H.left_galaxy = host_left_galaxy
 H.frame = function()
    host_left_battle_frame()
    follow_frame()
+   remember_frame()
 end
 return H
 end)()
