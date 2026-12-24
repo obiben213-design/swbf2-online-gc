@@ -12,6 +12,7 @@ Play Galactic Conquest online with friends, in co-op or versus, on the Steam ver
 - **Host leaves:** if the host leaves, the next player in line is asked to host so everyone can carry on. If they are gone or say no, the player after them is asked 25 seconds later. Rejoin finds the game however many times its host has changed.
 - **Even splits in versus:** both sides can start with half the galaxy.
 - **Chat:** on the galaxy screen and in the waiting room (press T).
+- **Galaxy setup (Advanced, host):** pick any two different sides (cross-era matchups like Republic vs Empire), and choose each planet's battle map from a scrolling list of every installed map with Conquest (stock or custom); the planet then shows that map's name. Setups can be saved, loaded, and shared as a text code. Players missing a custom map are told which ones (with the host's download links to copy) as soon as they join, and the host is told who is missing what. The setup is locked once the game starts.
 
 ## Install
 
@@ -36,7 +37,7 @@ Everyone in a game needs the same version of the mod.
 
 ## How to play
 
-- **Host:** Single Player > Galactic Conquest > Online Galactic Conquest > Host a game. Pick co-op or versus, who can join, and the number of players. Then press Start in the waiting room and pick a galaxy, or load a save.
+- **Host:** Single Player > Galactic Conquest > Online Galactic Conquest > Host a game. Pick co-op or versus, who can join, and the number of players. Then press Start in the waiting room and pick a galaxy, or load a save (Back to the waiting room returns before the game starts). Advanced (in the waiting room, and on the galaxy list while picking) has the galaxy setup.
 - **Join:** Online Galactic Conquest > Join a friend, Join with a code, Browse games, or Find Match.
 
 ## Uninstall

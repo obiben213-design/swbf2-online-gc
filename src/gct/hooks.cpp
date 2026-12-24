@@ -399,6 +399,7 @@ static LuaHook g_lua_hooks[] = {
    {"ScriptCB_LoadMetagameState", addr::ScriptCB_LoadMetagameState, "Galactic Conquest load", lua_wrapper<3>, nullptr, lua_bridge_run_shell_early},
    {"ScriptCB_BeginLobby", addr::ScriptCB_BeginLobby, "multiplayer lobby, hosting or joining", lua_wrapper<4>, nullptr, nullptr},
    {"ScriptCB_LaunchLobby", addr::ScriptCB_LaunchLobby, "multiplayer match starts", lua_wrapper<5>, nullptr, nullptr},
+   {"ReadDataFile", addr::ReadDataFile, "data file read", lua_wrapper<6>, nullptr, lua_bridge_mission_early},
 };
 
 // Reads the save without changing it (the game's load only copies the
@@ -432,7 +433,7 @@ static int call_lua_hook(int index, lua_State* L)
    // every few seconds.
    static DWORD last_logged[sizeof(g_lua_hooks) / sizeof(g_lua_hooks[0])] = {};
    const DWORD now = GetTickCount();
-   if (last_logged[index] == 0 || now - last_logged[index] > 3000) {
+   if (index != 6 && (last_logged[index] == 0 || now - last_logged[index] > 3000)) { // 6: every data file (not logged)
       log_line("Hook fired: %s (%s)", h.name, h.event);
       last_logged[index] = now ? now : 1;
    }
@@ -492,6 +493,7 @@ static const CallbackTable kTables[] = {
    {"sCallbacks", addr::sCallbacks, addr::sCallbacksCount},
    {"sLoadSaveCallbacks", addr::sLoadSaveCallbacks, addr::sLoadSaveCallbacksCount},
    {"sNetCallbacks", addr::sNetCallbacks, addr::sNetCallbacksCount},
+   {"sMissionCallbacks", addr::sMissionCallbacks, addr::sMissionCallbacksCount},
 };
 
 // Finds the single table entry for this hook. Returns null if the name is

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <algorithm>
 
 #include <cstdlib>
 #include <random>
@@ -24,6 +25,8 @@
 
 static char g_scripts_dir[MAX_PATH] = {};
 static char g_last_game_path[MAX_PATH] = {}; // gct\\last_game.ini
+static char g_galaxies_dir[MAX_PATH] = {};   // gct\\galaxies\\ (saved galaxy setups)
+static bool g_mission_early_done = false;    // mission_early.lua ran for this battle
 static bool g_lua_error_test = false; // [Debug] LuaErrorTest=1 in gct.ini
 static bool g_mission_lua = true;      // [Debug] MissionLua=0 in gct.ini: battles run without mission.lua (a test)
 
@@ -34,6 +37,7 @@ void lua_bridge_init(const char* gct_dir, const char* ini_path)
 {
    sprintf_s(g_scripts_dir, "%sscripts\\", gct_dir);
    sprintf_s(g_last_game_path, "%slast_game.ini", gct_dir);
+   sprintf_s(g_galaxies_dir, "%sgalaxies\\", gct_dir);
    g_lua_error_test = GetPrivateProfileIntA("Debug", "LuaErrorTest", 0, ini_path) != 0;
    g_mission_lua = GetPrivateProfileIntA("Debug", "MissionLua", 1, ini_path) != 0;
    if (!g_mission_lua) log_line("Debug: MissionLua=0 in gct.ini; battles run without mission.lua");
@@ -421,6 +425,161 @@ static int __cdecl GCT_Clock(lua_State* L)
 
 // The Lua environment the GCT_ functions were last put in (see ensure_registered).
 static lua_State* g_registered_state = nullptr;
+// ---- Clipboard and saved galaxy setups (galaxy.lua) -----------------------------
+
+// Text only: printable ASCII, at most 4000 characters (a galaxy code).
+static bool clean_text(const char* s, size_t max_len)
+{
+   if (!s) return false;
+   size_t n = 0;
+   for (; s[n]; n++) {
+      if (n >= max_len) return false;
+      const unsigned char c = (unsigned char)s[n];
+      if (c < 32 || c > 126) return false;
+   }
+   return true;
+}
+
+// GCT_ClipboardSet(text): puts the text on the Windows clipboard.
+static int __cdecl GCT_ClipboardSet(lua_State* L)
+{
+   const char* text = lua::tostring(L, 1);
+   bool ok = false;
+   if (clean_text(text, 4000) && OpenClipboard(nullptr)) {
+      const size_t n = strlen(text) + 1;
+      HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, n);
+      if (mem) {
+         void* p = GlobalLock(mem);
+         if (p) {
+            memcpy(p, text, n);
+            GlobalUnlock(mem);
+            EmptyClipboard();
+            ok = SetClipboardData(CF_TEXT, mem) != nullptr;
+         }
+         if (!ok) GlobalFree(mem);
+      }
+      CloseClipboard();
+   }
+   lua::pushboolean(L, ok ? 1 : 0);
+   return 1;
+}
+
+// GCT_ClipboardGet(): the clipboard's text (printable characters only, at
+// most 4000), or nil.
+static int __cdecl GCT_ClipboardGet(lua_State* L)
+{
+   char buf[4001] = {};
+   size_t n = 0;
+   if (OpenClipboard(nullptr)) {
+      HANDLE h = GetClipboardData(CF_TEXT);
+      const char* p = h ? (const char*)GlobalLock(h) : nullptr;
+      if (p) {
+         const size_t cap = GlobalSize(h);
+         for (size_t i = 0; i < cap && p[i] && n < 4000; i++) {
+            const unsigned char c = (unsigned char)p[i];
+            if (c >= 32 && c <= 126) buf[n++] = (char)c;
+         }
+         GlobalUnlock(h);
+      }
+      CloseClipboard();
+   }
+   if (n == 0) {
+      lua::pushnil(L);
+   } else {
+      lua::pushlstring(L, buf, n);
+   }
+   return 1;
+}
+
+// A saved setup's name: letters, digits, spaces, - and _, 1 to 24 characters.
+static bool galaxy_name_ok(const char* name)
+{
+   if (!name || !name[0]) return false;
+   size_t n = 0;
+   for (; name[n]; n++) {
+      const char c = name[n];
+      if (n >= 24) return false;
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' ||
+            c == '-' || c == '_'))
+         return false;
+   }
+   return name[0] != ' ';
+}
+
+// GCT_GalaxySave(name, code): saves a galaxy setup as gct\galaxies\<name>.txt.
+static int __cdecl GCT_GalaxySave(lua_State* L)
+{
+   const char* name = lua::tostring(L, 1);
+   const char* code = lua::tostring(L, 2);
+   bool ok = false;
+   if (galaxy_name_ok(name) && clean_text(code, 4000) && g_galaxies_dir[0]) {
+      CreateDirectoryA(g_galaxies_dir, nullptr);
+      char path[MAX_PATH];
+      sprintf_s(path, "%s%s.txt", g_galaxies_dir, name);
+      FILE* f = nullptr;
+      if (fopen_s(&f, path, "wb") == 0 && f) {
+         ok = fwrite(code, 1, strlen(code), f) == strlen(code);
+         fclose(f);
+      }
+   }
+   lua::pushboolean(L, ok ? 1 : 0);
+   return 1;
+}
+
+// GCT_GalaxyLoad(name): a saved setup's code, or nil.
+static int __cdecl GCT_GalaxyLoad(lua_State* L)
+{
+   const char* name = lua::tostring(L, 1);
+   char buf[4001] = {};
+   size_t n = 0;
+   if (galaxy_name_ok(name) && g_galaxies_dir[0]) {
+      char path[MAX_PATH];
+      sprintf_s(path, "%s%s.txt", g_galaxies_dir, name);
+      FILE* f = nullptr;
+      if (fopen_s(&f, path, "rb") == 0 && f) {
+         n = fread(buf, 1, 4000, f);
+         fclose(f);
+      }
+   }
+   buf[n] = 0;
+   if (n == 0 || !clean_text(buf, 4000)) {
+      lua::pushnil(L);
+   } else {
+      lua::pushlstring(L, buf, n);
+   }
+   return 1;
+}
+
+// GCT_GalaxyList(): the saved setups' names, sorted (at most 64).
+static int __cdecl GCT_GalaxyList(lua_State* L)
+{
+   std::vector<std::string> names;
+   if (g_galaxies_dir[0]) {
+      char pattern[MAX_PATH];
+      sprintf_s(pattern, "%s*.txt", g_galaxies_dir);
+      WIN32_FIND_DATAA fd;
+      HANDLE h = FindFirstFileA(pattern, &fd);
+      if (h != INVALID_HANDLE_VALUE) {
+         do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::string n = fd.cFileName;
+            if (n.size() < 5) continue;
+            n.resize(n.size() - 4);
+            if (galaxy_name_ok(n.c_str()) && names.size() < 64) names.push_back(n);
+         } while (FindNextFileA(h, &fd));
+         FindClose(h);
+      }
+   }
+   std::sort(names.begin(), names.end());
+   lua::newtable(L);
+   for (size_t i = 0; i < names.size(); i++) {
+      lua::pushnumber(L, (float)(i + 1));
+      lua::pushstring(L, names[i].c_str());
+      lua::rawset(L, -3);
+   }
+   return 1;
+}
+
 
 void lua_bridge_on_new_state(lua_State* L)
 {
@@ -448,6 +607,11 @@ void lua_bridge_on_new_state(lua_State* L)
    lua::set_global_function(L, "GCT_NetSend", GCT_NetSend);
    lua::set_global_function(L, "GCT_NetIsHost", GCT_NetIsHost);
    lua::set_global_function(L, "GCT_Clock", GCT_Clock);
+   lua::set_global_function(L, "GCT_ClipboardSet", GCT_ClipboardSet);
+   lua::set_global_function(L, "GCT_ClipboardGet", GCT_ClipboardGet);
+   lua::set_global_function(L, "GCT_GalaxySave", GCT_GalaxySave);
+   lua::set_global_function(L, "GCT_GalaxyLoad", GCT_GalaxyLoad);
+   lua::set_global_function(L, "GCT_GalaxyList", GCT_GalaxyList);
    gc_sync_register(L);
    battle_register(L);
    voice_register(L);
@@ -583,12 +747,36 @@ void lua_bridge_run_shell_early(lua_State* L)
       run_script_file(L, "shell.lua");
       run_script_file(L, "online.lua");
       run_script_file(L, "chat.lua");
+      run_script_file(L, "galaxy.lua");
    }
    gc_sync_apply_pending_in_place(L);
 }
 
+// A battle's mission script reads its first data file: mission_early.lua runs
+// before it, once per battle, so it can wrap the functions the mission script
+// uses to load its sides (a galaxy setup with other sides, or a map from the
+// other era). mission.lua runs later, on the battle's first frame.
+void lua_bridge_mission_early(lua_State* L)
+{
+   if (!L || g_mission_early_done) return;
+   // A mission script defines both (the menus' scripts do not define
+   // ScriptPostLoad).
+   const int top = lua::gettop(L);
+   lua::pushstring(L, "ScriptInit");
+   lua::gettable(L, addr::LUA_GLOBALSINDEX);
+   lua::pushstring(L, "ScriptPostLoad");
+   lua::gettable(L, addr::LUA_GLOBALSINDEX);
+   const bool mission = lua::type(L, -2) == addr::LUA_TFUNCTION && lua::type(L, -1) == addr::LUA_TFUNCTION;
+   lua::settop(L, top);
+   if (!mission) return;
+   g_mission_early_done = true;
+   ensure_registered(L);
+   run_script_file(L, "mission_early.lua");
+}
+
 void lua_bridge_on_frame(unsigned state_hash, lua_State* L)
 {
+   if (state_hash != addr::kStateHashMission) g_mission_early_done = false;
    if (!L) return;
    ensure_registered(L);
    if (!g_scripts_pending) {
@@ -602,6 +790,7 @@ void lua_bridge_on_frame(unsigned state_hash, lua_State* L)
       run_script_file(L, "shell.lua");
       run_script_file(L, "online.lua"); // the online menus (Phase 7)
       run_script_file(L, "chat.lua");   // chat (waiting room, galaxy)
+      run_script_file(L, "galaxy.lua"); // the galaxy setup (Advanced): sides, planet maps
    } else if (state_hash == addr::kStateHashMission) {
       if (!g_mission_lua) return;
       run_script_file(L, "mission.lua");

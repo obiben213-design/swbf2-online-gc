@@ -296,7 +296,7 @@ K.kDifficultyInfo = { normal = "The maps' own tickets and units.",
                       laststand = "You start with one planet. Enemy (AI) as Commando.",
                       custom = "You set each side's tickets and units (Custom rules)." }
 K.kMaxPlayers = 64
-local room_layout = new_layout("ifs.meta.title", { "start", "side", "voice", "leave" })
+local room_layout = new_layout("ifs.meta.title", { "start", "advanced", "side", "voice", "leave" })
 K.kFriendButtons = 8
 local friend_tags = {}
 for i = 1, K.kFriendButtons do
@@ -424,8 +424,12 @@ local function room_refresh(this)
    set_line(this, 11, note)
    -- Buttons: Start for the host; a side switch for versus players.
    this.buttons.start.hidden = not host
+   if this.buttons.advanced then
+      this.buttons.advanced.hidden = not host or not gct_mp_adv -- the galaxy setup (galaxy.lua)
+   end
    this.buttons.side.hidden = host or mode ~= "versus"
    set_label(this, "start", "Start")
+   set_label(this, "advanced", "Advanced")
    set_label(this, "side", "Switch side")
    set_label(this, "voice", "Voice chat")
    set_label(this, "leave", "Leave")
@@ -500,9 +504,14 @@ gct_mp_room = make_screen("gct_mp_room", room_layout, 11, {
       if not accept_ok(this) then
          return
       end
-      if this.CurButton == "start" and hosting() then
+      if this.CurButton == "advanced" and hosting() and gct_mp_adv then
+         push(gct_mp_adv)
+      elseif this.CurButton == "start" and hosting() then
          room_started = true
          log("the host starts: picking the galaxy")
+         if gct_galaxy_start_check then
+            gct_galaxy_start_check() -- tells the host who is missing the setup's maps
+         end
          if ifs_sp_gc_main and ScriptCB_IsScreenInStack and ScriptCB_IsScreenInStack("ifs_sp_gc_main") then
             -- Back to the page the online menus came from, showing only the
             -- galaxies (the page does not refresh its buttons on the way back).
@@ -2021,7 +2030,7 @@ K.kEven = {
 }
 K.kSides = { "first", "second", "random" }
 K.kSideNames = { first = "Rebels/Republic", second = "Empire/CIS", random = "random" }
-K.kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_even_side", "gct_online" }
+K.kOwnButtons = { "gct_even_gcw", "gct_even_cw", "gct_even_side", "gct_online", "gct_advanced", "gct_room_back" }
 
 local function even_side()
    local s = GCT_KeepGet("even_side")
@@ -2044,6 +2053,15 @@ local function choosing_galaxy()
    return room_started and GCT_NetIsHost() and true or false
 end
 
+-- Back to the waiting room from picking the galaxy (the game has not started:
+-- the host can talk to the players, change the setup, and press Start again).
+function K.room_back()
+   room_started = nil
+   log("the host went back to the waiting room")
+   ScriptCB_PushScreen("gct_mp_online")
+   ScriptCB_PushScreen("gct_mp_room")
+end
+
 -- The Remaster mod replaces the page's buttons with a scrolling list filled
 -- from ifs_sp_gc_main.datalist ({tag, string} entries; a string that is not a
 -- localization key is shown as written). On that page the mod's entries are
@@ -2058,6 +2076,10 @@ local function own_label(tag)
       return even_label(tag)
    elseif tag == "gct_even_side" then
       return "Side: " .. K.kSideNames[even_side()]
+   elseif tag == "gct_room_back" then
+      return "Back to the waiting room"
+   elseif tag == "gct_advanced" then
+      return "Advanced (galaxy setup)"
    end
    return "Online Galactic Conquest"
 end
@@ -2222,7 +2244,9 @@ local function fill_list(this)
    local even = choosing and settings().mode == "versus"
    for i = 1, table.getn(K.kOwnButtons) do
       local tag = K.kOwnButtons[i]
-      local shown = (tag == "gct_online" and not choosing) or (tag ~= "gct_online" and even)
+      local shown = (tag == "gct_online" and not choosing) or
+                    ((tag == "gct_room_back" or (tag == "gct_advanced" and gct_mp_adv)) and choosing) or
+                    (tag ~= "gct_online" and tag ~= "gct_room_back" and tag ~= "gct_advanced" and even)
       if shown then
          table.insert(keep, { tag = tag, string = own_label(tag) })
       end
@@ -2272,6 +2296,12 @@ local function set_own_labels(this)
    end
    if b.gct_online then
       RoundIFButtonLabel_fnSetUString(b.gct_online, U("Online Galactic Conquest"))
+   end
+   if b.gct_room_back then
+      RoundIFButtonLabel_fnSetUString(b.gct_room_back, U(own_label("gct_room_back")))
+   end
+   if b.gct_advanced then
+      RoundIFButtonLabel_fnSetUString(b.gct_advanced, U(own_label("gct_advanced")))
    end
 end
 
@@ -2323,6 +2353,12 @@ local function gc_page_flags(this)
    local even = choosing and settings().mode == "versus"
    if b.gct_online then
       b.gct_online.hidden = choosing or nil
+   end
+   if b.gct_room_back then
+      b.gct_room_back.hidden = (not choosing) or nil
+   end
+   if b.gct_advanced then
+      b.gct_advanced.hidden = (not choosing or not gct_mp_adv) or nil
    end
    for tag, _ in pairs(K.kEven) do
       if b[tag] then
@@ -2405,6 +2441,19 @@ local function add_gc_button()
       end
    end
 
+   -- Esc while picking the galaxy: back to the waiting room (the stock Back
+   -- left the online game half set up).
+   local stock_back = screen.Input_Back
+   screen.Input_Back = function(this, a, b)
+      if choosing_galaxy() then
+         K.room_back()
+         return
+      end
+      if stock_back then
+         return stock_back(this, a, b)
+      end
+   end
+
    local stock_accept = screen.Input_Accept
    screen.Input_Accept = function(this, a, b)
       if page_is_list(this) then
@@ -2416,6 +2465,18 @@ local function add_gc_button()
       if this.CurButton == "gct_online" then
          if accept_ok(this) then
             push(gct_mp_online)
+         end
+         return
+      end
+      if this.CurButton == "gct_advanced" then
+         if accept_ok(this) and choosing_galaxy() and gct_mp_adv then
+            push(gct_mp_adv) -- the galaxy setup, before picking the galaxy (Phase 10)
+         end
+         return
+      end
+      if this.CurButton == "gct_room_back" then
+         if accept_ok(this) and choosing_galaxy() then
+            K.room_back()
          end
          return
       end
@@ -2656,6 +2717,7 @@ local function notice(text, after)
    table.insert(notices, { text = text, after = after })
    log("notice: " .. text)
 end
+gct_ui.notice = notice -- for galaxy.lua
 
 local function show_notices()
    if table.getn(notices) == 0 or type(Popup_Ok) ~= "table" or busy_shown or popup_open() then

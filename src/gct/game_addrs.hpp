@@ -43,6 +43,9 @@ constexpr uintptr_t GameLoop_CallUpdate = 0x00617A97;
 
 constexpr uintptr_t sCallbacks = 0x007E69E0;          // 91 entries (D LuaCallbacks.cpp)
 constexpr unsigned sCallbacksCount = 91;
+constexpr uintptr_t sMissionCallbacks = 0x007E7380;   // 220 entries (D LuaCallbacks_Mission.cpp)
+constexpr unsigned sMissionCallbacksCount = 220;
+constexpr uintptr_t ReadDataFile = 0x0058AC50;        // mission scripts load their data (D)
 constexpr uintptr_t sLoadSaveCallbacks = 0x007E7170;  // 64 entries (D LuaCallbacks_LoadSave.cpp)
 constexpr unsigned sLoadSaveCallbacksCount = 64;
 constexpr uintptr_t sNetCallbacks = 0x007E7A60;       // 135 entries (D LuaCallbacks_Net.cpp)

@@ -267,20 +267,43 @@ local function chat_allowed()
           not (gct_battle_starting and gct_battle_starting()) and true or false
 end
 
--- What the lines say now.
+-- A line too long for one row goes on over the next rows (Phase 10: long
+-- lines, like the captain note or a join message, were cut off at the
+-- row's edge), broken between words.
+local kRowChars = 68
+local function wrap(text, rows)
+   while string.len(text) > kRowChars do
+      local cut = kRowChars
+      for i = kRowChars, math.floor(kRowChars / 2), -1 do
+         if string.sub(text, i, i) == " " then
+            cut = i
+            break
+         end
+      end
+      table.insert(rows, string.sub(text, 1, cut))
+      text = "    " .. string.gsub(string.sub(text, cut + 1), "^ +", "")
+   end
+   table.insert(rows, text)
+end
+
+-- What the lines say now (the newest rows, kShow at most).
 local function wanted()
    local l = lines()
-   local out = {}
+   local rows = {}
    local n = table.getn(l)
    local first = math.max(1, n - kShow + 1)
    for i = first, n do
       local recent_enough = shown_at[i] and ticks - shown_at[i] < kShowTicks
       if typing or recent_enough then
-         table.insert(out, l[i].name .. ": " .. l[i].text)
+         wrap(l[i].name .. ": " .. l[i].text, rows)
       end
    end
    if typing then
-      table.insert(out, "Say: " .. typing .. "_")
+      wrap("Say: " .. typing .. "_", rows)
+   end
+   local out = {}
+   for i = math.max(1, table.getn(rows) - kShow + 1), table.getn(rows) do
+      table.insert(out, rows[i])
    end
    return out
 end

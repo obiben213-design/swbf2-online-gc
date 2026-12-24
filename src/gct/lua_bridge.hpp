@@ -20,3 +20,4 @@ void lua_bridge_on_new_state(lua_State* L);
 void lua_bridge_on_frame(unsigned state_hash, lua_State* L);
 // Runs shell.lua now if this shell environment has not run it yet.
 void lua_bridge_run_shell_early(lua_State* L);
+void lua_bridge_mission_early(lua_State* L);

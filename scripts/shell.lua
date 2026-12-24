@@ -118,7 +118,7 @@ local kOnlineKeys = {
    "turn", "turn_start", "seats", "teams", "team_picks", "even_side", "battle_live",
    "battle_soon", "battle_left", "battle_side", "bscreen", "host_left_battle",
    "need_ready", "net_changes", "delta_seq", "takeover_from", "takeover_root", "host_cards", "cards_host", "gc_victory", "turn_clock", "mouse_prefs",
-   "last_stand_done",
+   "last_stand_done", "galaxy_setup", "battle_sides",
 }
 function gct_clear_online_state(why)
    for i = 1, table.getn(kOnlineKeys) do
