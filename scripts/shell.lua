@@ -316,7 +316,7 @@ end
 --   Commando    150 more tickets and 32 units in the field
 --   Last Stand  as Commando, and the players start with a single planet
 -- or Custom, and versus always: the host sets each side's tickets and units
--- in the field (up to 48 a side) itself; 0 keeps the map's own. "own" is the
+-- in the field (up to 75 a side, Phase 10) itself; 0 keeps the map's own. "own" is the
 -- host's side, "other" the other side (in co-op, the AI's). The host applies
 -- them when a battle starts (mission.lua), as it runs the battle and the AI.
 -- ===========================================================================
@@ -327,6 +327,21 @@ gct_kDifficulty = {
    commando = { add = 150, units = 32 },
    laststand = { add = 150, units = 32 },
 }
+
+-- The most units in the field either side has under the host's rules (nil:
+-- the map's own), so every machine can make room for them (Phase 10).
+function gct_battle_units_max()
+   local r = gct_battle_rules()
+   local n = 0
+   if type(r) == "table" then
+      for _, side in pairs({ r.own, r.other }) do
+         if type(side) == "table" and type(side.units) == "number" and side.units > n then
+            n = side.units
+         end
+      end
+   end
+   return n > 0 and math.min(75, n) or nil
+end
 
 function gct_battle_rules()
    local diff = host_setting("difficulty") or "normal"
@@ -346,7 +361,7 @@ function gct_battle_rules()
       if t <= 0 and u <= 0 then
          return nil
       end
-      return { tickets = (t > 0) and math.min(5000, t) or nil, units = (u > 0) and math.min(48, u) or nil }
+      return { tickets = (t > 0) and math.min(5000, t) or nil, units = (u > 0) and math.min(75, u) or nil }
    end
    local own, other = side(r.own_t, r.own_u), side(r.other_t, r.other_u)
    if not own and not other then
@@ -2117,7 +2132,9 @@ local function battle_host_tick()
          battle.session = id
          local t = turn_state()
          local msg = { kind = "battle", session = id, pass = battle.pass, mode = t.mode,
-                       setup = last_mission_setup, bonus = ifs_freeform_main.activeBonus }
+                       setup = last_mission_setup, bonus = ifs_freeform_main.activeBonus,
+                       units = gct_battle_units_max() }
+         GCT_KeepSet("battle_units_max", msg.units) -- room for them (mission_early.lua)
          -- Voice distances for this map, the same for everyone.
          if GCT_VoiceMapDistances then
             local full, range, walls = GCT_VoiceMapDistances(tostring(battle.map))
@@ -2514,6 +2531,10 @@ function gct_battle_message(from, m)
       end
       battle = { role = "join", session = m.session, pass = m.pass,
                  setup = clean_setup(m.setup, 4, { n = 400 }), bonus = clean_bonus(m.bonus) }
+      -- The most units a side has in the field: every machine makes room for
+      -- that many soldiers before the map loads (mission_early.lua).
+      GCT_KeepSet("battle_units_max", (type(m.units) == "number" and m.units >= 1 and m.units <= 75) and
+                                      math.floor(m.units) or nil)
       local t = turn_state()
       local voice = nil
       if type(m.voice) == "table" and type(m.voice.full) == "number" and type(m.voice.range) == "number" then

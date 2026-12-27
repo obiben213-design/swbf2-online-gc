@@ -664,6 +664,13 @@ if type(live) == "table" then
       local by_team = { [my_team] = r.own, [3 - my_team] = r.other }
       for team = 1, 2 do
          local side = by_team[team]
+         -- Both armies were made big as the map loaded (mission_early.lua);
+         -- a side these rules give no unit count goes back to the map's own.
+         local own_count = type(gct_map_unit_counts) == "table" and gct_map_unit_counts[team]
+         if own_count and SetUnitCount and not (type(side) == "table" and type(side.units) == "number") then
+            SetUnitCount(team, own_count)
+            GCT_Log("battle: team " .. team .. " keeps the map's own " .. own_count .. " units in the field")
+         end
          if type(side) == "table" then
             local before = GetReinforcementCount and GetReinforcementCount(team)
             if SetReinforcementCount and type(side.tickets) == "number" then
@@ -672,7 +679,7 @@ if type(live) == "table" then
                SetReinforcementCount(team, before + side.add)
             end
             if SetUnitCount and type(side.units) == "number" then
-               SetUnitCount(team, math.max(1, math.min(48, side.units)))
+               SetUnitCount(team, math.max(1, math.min(75, side.units)))
             end
             GCT_Log("battle: " .. tostring(r.name) .. " rules: team " .. team .. " (" ..
                     ((team == my_team) and "the host's side" or "the other side") .. ") tickets " .. tostring(before) ..
@@ -723,6 +730,12 @@ if type(live) == "table" then
          end
          GCT_Log("battle: soldiers capped by tickets; players kept the last tickets (team 1: " ..
                  gct_spawn_humans[1] .. ", team 2: " .. gct_spawn_humans[2] .. ")")
+      end
+      -- How many are really fighting, every 30 s (Phase 10).
+      if now() - (gct_alive_logged or -100) >= 30 then
+         gct_alive_logged = now()
+         GCT_Log("battle: in the field now: team 1 " .. tostring(GetNumTeamMembersAlive(1)) ..
+                 ", team 2 " .. tostring(GetNumTeamMembersAlive(2)))
       end
       for team = 1, 2 do
          local tickets = GetReinforcementCount(team)

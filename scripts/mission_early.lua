@@ -16,14 +16,173 @@
 if not GCT_KeepGet then
    return
 end
+
+local function log(text)
+   GCT_Log("mission_early: " .. text)
+end
+
+-- Room for dropped health and ammo packs (Phase 10). Every pack on the
+-- ground, from an engineer's dispenser or from a dead soldier, takes a place
+-- in one pool the game makes 25 big. With bigger armies the dead soldiers'
+-- packs filled it, and an engineer's drop then did nothing (the game makes no
+-- pack while the pool is full). The pool is made big enough for the battle's
+-- soldiers on every machine; the map's own size stays if it is bigger.
+do
+   local units = GCT_KeepGet("battle_units_max")
+   if type(units) ~= "number" or units < 1 or units > 75 then
+      units = 32
+   end
+   local items = 2 * math.floor(units) + 16
+   local stock_pool = SetMemoryPoolSize
+   if type(stock_pool) == "function" then
+      SetMemoryPoolSize = function(...)
+         if arg[1] == "PowerupItem" and type(arg[2]) == "number" and arg[2] < items then
+            arg[2] = items
+         end
+         return stock_pool(unpack(arg))
+      end
+      stock_pool("PowerupItem", items)
+      log("room for " .. items .. " health and ammo packs on the ground")
+   end
+end
+
+-- Room for more soldiers (Phase 10). The host's rules can put up to 75 units
+-- a side in the field (the game's own battles have 32, its XL battles about
+-- 75). The map's script sizes the game's memory for its own count, so with
+-- more units every machine makes the per-soldier memory big enough before
+-- the map loads: the map's own size, or enough for the larger count,
+-- whichever is bigger.
+do
+   local units = GCT_KeepGet("battle_units_max")
+   local stock_pool = SetMemoryPoolSize
+   if type(units) == "number" and units >= 1 and units <= 75 and type(stock_pool) == "function" then
+      local soldiers = 2 * math.floor(units) + 16 -- both sides, and room for players and heroes
+      local need = {
+         UnitAgent = soldiers, UnitController = soldiers, Navigator = soldiers, PathFollower = soldiers,
+         Aimer = soldiers + 40, EnergyBar = soldiers * 4, AmmoCounter = soldiers * 4, Weapon = soldiers * 4,
+      }
+      local scale = units / 32
+      if units > 32 then -- the map's own memory is enough for 32 a side
+         SetMemoryPoolSize = function(...)
+            local name, size = arg[1], arg[2]
+            if type(name) == "string" and need[name] and type(size) == "number" then
+               arg[2] = math.max(size, need[name], math.floor(size * scale + 0.5))
+            end
+            return stock_pool(unpack(arg))
+         end
+         for name, n in pairs(need) do
+            stock_pool(name, n)
+         end
+      end
+      -- The game makes every soldier a battle can have while the map loads,
+      -- from each side's unit count at that moment (the map's own, set by
+      -- its script); raising the count later (10.0.7 did it as the battle
+      -- started) cannot add soldiers that were never made. So each army's
+      -- count is raised here, as the script sets it; the host's rules then
+      -- set each side's exact count when the battle starts (mission.lua).
+      local stock_count = SetUnitCount
+      if type(stock_count) == "function" then
+         SetUnitCount = function(...)
+            local team, n = arg[1], arg[2]
+            if (team == 1 or team == 2) and type(n) == "number" and n < units then
+               gct_map_unit_counts = gct_map_unit_counts or {}
+               gct_map_unit_counts[team] = n -- the map's own, for a side the rules leave alone (mission.lua)
+               log("team " .. team .. ": the map has " .. n .. " units; made " .. math.floor(units))
+               arg[2] = math.floor(units)
+            end
+            return stock_count(unpack(arg))
+         end
+      end
+      -- Each soldier class also has a most-at-once count from the map
+      -- (AddUnitClass: riflemen up to 25, snipers up to 4 ...), and the game
+      -- spawns no AI soldier once every class is full; one less per class
+      -- while a player is on the side. Those add up to about 40 on most
+      -- maps, so 10.0.8 still stopped there (Phase 10). Each class's limits
+      -- are kept as the script sets them and, once the map has loaded,
+      -- raised by the same share as its army, with the rest given to its
+      -- biggest class, so the classes can always hold the whole army.
+      local stock_class = AddUnitClass
+      local classes = { [1] = {}, [2] = {} }
+      if type(stock_class) == "function" then
+         AddUnitClass = function(...)
+            local team, name, lo, hi = arg[1], arg[2], arg[3], arg[4]
+            if classes[team] and type(name) == "string" then
+               local list = classes[team]
+               local found
+               for _, c in ipairs(list) do
+                  if c.name == name then
+                     found = c
+                  end
+               end
+               if not found then
+                  found = { name = name }
+                  table.insert(list, found)
+               end
+               found.lo = type(lo) == "number" and lo or 0
+               found.hi = type(hi) == "number" and hi or nil
+            end
+            return stock_class(unpack(arg))
+         end
+      end
+      local stock_post = ScriptPostLoad
+      if type(stock_post) == "function" and type(stock_class) == "function" then
+         ScriptPostLoad = function(...)
+            for team = 1, 2 do
+               local list = classes[team]
+               local map_count = type(gct_map_unit_counts) == "table" and gct_map_unit_counts[team]
+               if map_count and map_count > 0 and table.getn(list) > 0 then
+                  local share = units / map_count
+                  local room, biggest = 0, nil
+                  for _, c in ipairs(list) do
+                     if c.hi and c.hi < 1000 then
+                        c.new = math.max(c.hi, math.ceil(c.hi * share))
+                        room = room + c.new - 1 -- one kept back while a player is on the side
+                        if not biggest or c.new > biggest.new then
+                           biggest = c
+                        end
+                     elseif not c.hi then
+                        room = room + units -- no limit on this class
+                     end
+                  end
+                  if biggest and room < units + 2 then
+                     biggest.new = biggest.new + (units + 2 - room)
+                  end
+                  -- A Galactic Conquest battle starts with only the basic
+                  -- trooper (the others are bought on the galaxy), so the
+                  -- trooper class alone can hold the whole army; one more
+                  -- for the one held back while a player is on the side.
+                  local trooper
+                  for _, c in ipairs(list) do
+                     if not trooper and c.new and (string.find(c.name, "rifleman", 1, true) or string.find(c.name, "soldier", 1, true)) then
+                        trooper = c
+                     end
+                  end
+                  trooper = trooper or (list[1] and list[1].new and list[1])
+                  if trooper and trooper.new < units + 1 then
+                     trooper.new = math.floor(units) + 1
+                  end
+                  local total = 0
+                  for _, c in ipairs(list) do
+                     if c.new then
+                        stock_class(team, c.name, c.lo, c.new)
+                        total = total + c.new
+                     end
+                  end
+                  log("team " .. team .. ": soldier class limits raised to " .. total .. " in all for " ..
+                      math.floor(units) .. " units")
+               end
+            end
+            return stock_post(unpack(arg))
+         end
+      end
+      log("room for " .. math.floor(units) .. " units a side (" .. soldiers .. " soldiers)")
+   end
+end
+
 local want = GCT_KeepGet("battle_sides")
 local kSides = { rep = true, cis = true, imp = true, all = true }
 if type(want) ~= "table" or not kSides[want[1]] or not kSides[want[2]] or want[1] == want[2] then
    return
-end
-
-local function log(text)
-   GCT_Log("mission_early: " .. text)
 end
 
 -- Each side's stock classes (the galaxy's unit cards buy these by role).

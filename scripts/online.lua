@@ -707,7 +707,14 @@ K.kRuleRows = {
    { id = "own_u", name = "Your units in the field" },
    { id = "other_u", name = "Their units in the field" },
 }
-K.kTicketsMax, K.kUnitsMax = 1500, 48
+K.kTicketsMax, K.kUnitsMax = 1500, 75 -- 75 a side, as the game's XL battles (Phase 10; was 48)
+
+-- The tickets that suit a number of units in the field (Phase 10): the
+-- game's own battles have 150 tickets for 32 units, so about 4.7 tickets a
+-- unit, to the nearest 25 (75 units: 350).
+function gct_rule_tickets_for(units)
+   return math.max(50, math.min(K.kTicketsMax, math.floor(units * 150 / 32 / 25 + 0.5) * 25))
+end
 
 -- A slider's 0..1 as a value: the first 3% is "the map's own" (0).
 function gct_rule_value(row, x)
@@ -771,6 +778,12 @@ function gct_rules_set(this, i, v)
    local s = settings()
    s.rules = s.rules or {}
    s.rules[K.kRuleRows[i].id] = v
+   -- A side's units moved: its tickets go to the number that suits them
+   -- (Phase 10); the host can move the tickets from there.
+   local id = K.kRuleRows[i].id
+   if v and v > 0 and (id == "own_u" or id == "other_u") then
+      s.rules[string.sub(id, 1, -2) .. "t"] = gct_rule_tickets_for(v)
+   end
    GCT_KeepSet("host_settings", s)
    this.rsel = i
    gct_rules_refresh(this)
